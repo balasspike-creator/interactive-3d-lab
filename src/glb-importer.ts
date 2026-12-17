@@ -258,7 +258,22 @@ export async function loadGlbFileAsLabModel(file: File): Promise<BuiltLabModel> 
       summary,
       root,
       parts,
-      dispose: () => disposeObjectTree(root),
+      dispose: () => {
+        // Explicitly dispose imported GLB/GLTF textures before disposing materials & geometries
+        const textures = new Set<THREE.Texture>();
+        root.traverse((obj) => {
+          if (!(obj instanceof THREE.Mesh)) return;
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            for (const val of Object.values(mat)) {
+              if (val instanceof THREE.Texture) textures.add(val);
+            }
+          }
+        });
+        for (const tex of textures) tex.dispose();
+        disposeObjectTree(root);
+      },
     };
   } finally {
     URL.revokeObjectURL(objectUrl);

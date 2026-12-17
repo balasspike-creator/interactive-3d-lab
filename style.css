@@ -1003,6 +1003,137 @@ input[type='range']::-webkit-slider-thumb {
   box-shadow: 0 0 20px rgba(52, 211, 153, 0.85);
 }
 
+.air-cursor-badge {
+  position: absolute;
+  top: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(10, 18, 34, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  font-size: 0.64rem;
+  font-weight: 600;
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+
+.cam-gear-btn {
+  position: absolute;
+  top: -4px;
+  right: 4px;
+  z-index: 4;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-bright);
+  background: rgba(10, 18, 34, 0.92);
+  color: #e0f2fe;
+  font-size: 0.85rem;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 140ms ease, background 160ms ease;
+}
+
+.cam-gear-btn:hover {
+  transform: rotate(30deg);
+  background: rgba(56, 189, 248, 0.25);
+}
+
+.hand-settings {
+  position: fixed;
+  bottom: 158px;
+  left: 16px;
+  z-index: 32;
+  width: 256px;
+  padding: 13px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-strong);
+  display: grid;
+  gap: 10px;
+}
+
+.hs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hs-header h3 {
+  font-family: var(--font-display);
+  font-size: 0.86rem;
+  color: var(--accent);
+}
+
+.hs-group {
+  display: grid;
+  gap: 5px;
+}
+
+.hs-label,
+.hs-label-row {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+}
+
+.hs-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.hs-label-row .mono {
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.hs-group input[type='range'] {
+  width: 100%;
+}
+
+.hs-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.5);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.hs-preset-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 0.69rem;
+  font-weight: 600;
+  padding: 5px 4px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.hs-preset-btn.active {
+  background: rgba(56, 189, 248, 0.24);
+  color: #e0f2fe;
+}
+
+.hs-toggles {
+  display: flex;
+  gap: 6px;
+}
+
+.hs-diag {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.52);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 0.66rem;
+  color: #93c5fd;
+  text-align: center;
+}
+
 /* ============================================================================
  * Hover Label, Toast & Drag-Drop Overlay
  * ========================================================================== */

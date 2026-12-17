@@ -15,7 +15,12 @@ import { HandTrackerCore } from './hand-core.ts';
 import { CAMERA_ZOOM_LIMITS, HandGestureAnalyzer } from './hand-gestures.ts';
 import { LabSceneController } from './lab-scene.ts';
 import { BUILT_IN_MODELS, type BuiltLabModel } from './models-library.ts';
-import { createCursorFilter, createExplodeFilter } from './one-euro-filter.ts';
+import {
+  CURSOR_FILTER_PRESETS,
+  createCursorFilter,
+  createExplodeFilter,
+  type CursorSmoothingPreset,
+} from './one-euro-filter.ts';
 import { LabAudioEngine } from './sound.ts';
 import type {
   AssemblyStatus,
@@ -33,6 +38,9 @@ interface CatalogItem {
 }
 
 const DWELL_CLICK_MS = 700;
+const DWELL_GRACE_MS = 140;
+const DWELL_COOLDOWN_MS = 450;
+const HAND_LOSS_GRACE_MS = 180;
 const DWELL_CIRCUMFERENCE = 2 * Math.PI * 18; // r = 18 in SVG
 
 /* ----------------------------------------------------------------------------
@@ -117,7 +125,18 @@ const cameraRing = document.getElementById('camera-ring')!;
 const cameraStatusDot = document.getElementById('camera-status-dot')!;
 const cameraStatusText = document.getElementById('camera-status-text')!;
 const airCursor = document.getElementById('air-cursor')!;
+const airCursorBadge = document.getElementById('air-cursor-badge')!;
 const airDwellRing = document.getElementById('air-dwell-ring') as unknown as SVGCircleElement;
+
+const btnHandSettings = document.getElementById('btn-hand-settings') as HTMLButtonElement;
+const btnCloseHandSettings = document.getElementById('btn-close-hand-settings') as HTMLButtonElement;
+const handSettingsPanel = document.getElementById('hand-settings-panel')!;
+const handMarginSlider = document.getElementById('hand-margin-slider') as HTMLInputElement;
+const handMarginVal = document.getElementById('hand-margin-val')!;
+const handRotSpeedSlider = document.getElementById('hand-rotspeed-slider') as HTMLInputElement;
+const handRotSpeedVal = document.getElementById('hand-rotspeed-val')!;
+const btnHandMirror = document.getElementById('btn-hand-mirror') as HTMLButtonElement;
+const handDiag = document.getElementById('hand-diag')!;
 
 /* ----------------------------------------------------------------------------
  * Application state
@@ -140,17 +159,25 @@ let currentParts: PartSpec[] = [];
 let activeDrawerPart: PartSpec | null = null;
 let currentMode: LabMode = 'explore';
 let currentSubMode: AssemblySubMode = 'free';
-let handExplodeEnabled = true;
+// Default OFF so opening the camera gives rock-solid navigation without accidental explosions
+let handExplodeEnabled = false;
+let handActiveMargin = 0.11;
+let handMirrorEnabled = true;
 let animEnabled = true;
 let voiceEnabled = false;
 let lastHoveredId: string | null = null;
 let lastSpokenPartId: string | null = null;
 let toastTimer: number | null = null;
 
-// Air cursor dwell tracking
+// Air cursor dwell tracking with edge grace & cooldown
 let lastAirHoveredEl: HTMLElement | null = null;
 let airDwellStartMs = 0;
+let airDwellLostAtMs = 0;
+let airDwellFiredAtMs = 0;
 let airDwellFiredForEl: HTMLElement | null = null;
+
+// Brief hand-loss grace timer so 1-3 blurred frames never drop a LEGO piece mid-air
+let handLossTimer: number | null = null;
 
 function showToast(message: string, durationMs = 2500): void {
   toastEl.textContent = message;
@@ -266,6 +293,10 @@ const labScene = new LabSceneController(viewport, {
     } else {
       showToast(`Clack! Encaixado: ${part.name}`, 1800);
     }
+  },
+  onOutOfOrderDrop: (_attempted, required) => {
+    audio.playStepError();
+    showToast(`Passo a Passo: encaixa primeiro "${required.name}" (ou muda para Livre).`, 3000);
   },
   onAnimationStatus: (text) => {
     if (!text) {
@@ -445,14 +476,40 @@ function clearAirHover(): void {
     lastAirHoveredEl = null;
   }
   airDwellStartMs = 0;
+  airDwellLostAtMs = 0;
   airDwellFiredForEl = null;
   airDwellRing.style.strokeDashoffset = String(DWELL_CIRCUMFERENCE);
 }
 
 function findAirInteractiveAt(clientX: number, clientY: number): HTMLElement | null {
-  const el = document.elementFromPoint(clientX, clientY);
-  if (!el) return null;
-  return el.closest('[data-air-interactive]') as HTMLElement | null;
+  // Exact hit first
+  const direct = document.elementFromPoint(clientX, clientY);
+  const hitDirect = direct?.closest('[data-air-interactive]') as HTMLElement | null;
+  if (hitDirect) return hitDirect;
+
+  // Forgiving 10px edge ring around interactive buttons for comfortable air pointing
+  const offsets: ReadonlyArray<[number, number]> = [
+    [-10, 0], [10, 0], [0, -10], [0, 10],
+  ];
+  for (const [ox, oy] of offsets) {
+    const el = document.elementFromPoint(clientX + ox, clientY + oy);
+    const match = el?.closest('[data-air-interactive]') as HTMLElement | null;
+    if (match) return match;
+  }
+  return null;
+}
+
+function resetLostHand(): void {
+  gestureAnalyzer.reset();
+  cursorFilter.reset();
+  explodeFilter.reset();
+  airCursor.classList.add('hidden');
+  airCursorBadge.classList.add('hidden');
+  twoHandZoomHud.classList.add('hidden');
+  cameraRing.classList.remove('pinch', 'zoom');
+  clearAirHover();
+  labScene.endTwoHandZoom();
+  labScene.clearHandHover();
 }
 
 const handTracker = new HandTrackerCore(cameraPreview, {
@@ -477,18 +534,25 @@ const handTracker = new HandTrackerCore(cameraPreview, {
     btnCameraLabel.textContent = active ? 'Desativar Gestos' : 'Ativar Gestos';
     btnHandExplode.classList.toggle('hidden', !active || currentMode === 'assembly');
   },
+  onDiagnostics: (stats) => {
+    handDiag.textContent = `FPS: ${stats.fps} · ${stats.latencyMs} ms · ${stats.delegate ?? '—'} · ${stats.wasmSource ?? '—'}`;
+  },
   onLandmarks: (detection) => {
     if (!detection) {
-      gestureAnalyzer.reset();
-      cursorFilter.reset();
-      explodeFilter.reset();
-      airCursor.classList.add('hidden');
-      twoHandZoomHud.classList.add('hidden');
-      cameraRing.classList.remove('pinch', 'zoom');
-      clearAirHover();
-      labScene.endTwoHandZoom();
-      labScene.clearHandHover();
+      // Grace period before dropping an active drag/rotation on brief webcam motion blur
+      if (handLossTimer === null) {
+        const delay = labScene.isHoldingPart ? HAND_LOSS_GRACE_MS : 90;
+        handLossTimer = window.setTimeout(() => {
+          handLossTimer = null;
+          resetLostHand();
+        }, delay);
+      }
       return;
+    }
+
+    if (handLossTimer !== null) {
+      window.clearTimeout(handLossTimer);
+      handLossTimer = null;
     }
 
     const tSec = detection.timestampMs / 1000;
@@ -499,6 +563,7 @@ const handTracker = new HandTrackerCore(cameraPreview, {
       {
         isHoldingPart: labScene.isHoldingPart,
         isAssemblyMode: currentMode === 'assembly',
+        activeMargin: handActiveMargin,
       },
     );
 
@@ -506,7 +571,7 @@ const handTracker = new HandTrackerCore(cameraPreview, {
     cameraRing.classList.toggle('pinch', frame.isPinching && !frame.twoHandZoom.active);
     cameraRing.classList.toggle('zoom', frame.twoHandZoom.active);
 
-    // 1. Explicit symmetric 2-hand pinch zoom (highest priority state)
+    // 1. Explicit symmetric 2-hand pinch zoom (highest priority)
     if (frame.twoHandZoom.active) {
       clearAirHover();
       if (frame.twoHandZoom.justStarted) {
@@ -527,7 +592,8 @@ const handTracker = new HandTrackerCore(cameraPreview, {
       airCursor.style.top = `${my}px`;
       airCursor.classList.remove('hidden', 'locked', 'pinching');
       airCursor.classList.add('zooming');
-      cameraStatusText.textContent = 'Zoom 2 mãos ativo';
+      airCursorBadge.textContent = `Zoom ${Math.round(frame.twoHandZoom.ratio * 100)}%`;
+      airCursorBadge.classList.remove('hidden');
       return;
     }
 
@@ -537,28 +603,37 @@ const handTracker = new HandTrackerCore(cameraPreview, {
       airCursor.classList.remove('zooming');
     }
 
-    // 2. Single-hand cursor filtering (One Euro Filter 2D)
+    // 2. Smooth cursor filtering — follow live pinch midpoint while actively dragging/rotating!
     const smoothCursor = cursorFilter.filter(frame.cursorPoint.x, frame.cursorPoint.y, tSec);
-    const targetSelection = frame.anchorLocked ? frame.selectionPoint : smoothCursor;
+    const visualPoint = frame.isPinching
+      ? smoothCursor
+      : (frame.anchorLocked ? frame.selectionPoint : smoothCursor);
+    const pickPoint = frame.anchorLocked && !frame.isPinching ? frame.selectionPoint : smoothCursor;
 
-    const cx = targetSelection.x * window.innerWidth;
-    const cy = targetSelection.y * window.innerHeight;
+    const cx = visualPoint.x * window.innerWidth;
+    const cy = visualPoint.y * window.innerHeight;
     airCursor.style.left = `${cx}px`;
     airCursor.style.top = `${cy}px`;
     airCursor.classList.remove('hidden', 'zooming');
     airCursor.classList.toggle('locked', frame.anchorLocked && !frame.isPinching);
     airCursor.classList.toggle('pinching', frame.isPinching);
 
-    // Friendly live state text
-    const stateLabel =
+    const badgeText =
       frame.state === 'dragging-part'
         ? 'A mover peça'
         : frame.state === 'rotating-model'
-          ? 'A rodar modelo'
+          ? 'A rodar'
           : frame.state === 'swipe'
-            ? 'A trocar modelo...'
-            : 'A apontar';
-    cameraStatusText.textContent = stateLabel;
+            ? 'A trocar...'
+            : frame.anchorLocked
+              ? 'Mira travada'
+              : '';
+    if (badgeText) {
+      airCursorBadge.textContent = badgeText;
+      airCursorBadge.classList.remove('hidden');
+    } else {
+      airCursorBadge.classList.add('hidden');
+    }
 
     // 3. Horizontal open-hand swipe (blocked whenever holding a part)
     if (frame.swipe !== null && !labScene.isHoldingPart) {
@@ -567,51 +642,69 @@ const handTracker = new HandTrackerCore(cameraPreview, {
       return;
     }
 
-    // 4. Air cursor interaction with large UI buttons (pinch OR 700ms dwell)
+    // 4. Air cursor UI buttons (pinch OR 700ms dwell with 140ms edge grace & 450ms cooldown)
     const uiTarget = labScene.isHoldingPart ? null : findAirInteractiveAt(cx, cy);
     if (uiTarget !== lastAirHoveredEl) {
-      clearAirHover();
       if (uiTarget) {
+        if (lastAirHoveredEl) lastAirHoveredEl.classList.remove('air-hover');
         uiTarget.classList.add('air-hover');
         lastAirHoveredEl = uiTarget;
         airDwellStartMs = detection.timestampMs;
+        airDwellLostAtMs = 0;
+        airDwellFiredForEl = null;
         audio.playHover();
+      } else if (lastAirHoveredEl) {
+        if (airDwellLostAtMs === 0) airDwellLostAtMs = detection.timestampMs;
+        if (detection.timestampMs - airDwellLostAtMs >= DWELL_GRACE_MS) {
+          clearAirHover();
+        }
       }
+    } else if (uiTarget) {
+      airDwellLostAtMs = 0;
     }
 
     if (uiTarget) {
       const dwellProgress = Math.min(1, (detection.timestampMs - airDwellStartMs) / DWELL_CLICK_MS);
       airDwellRing.style.strokeDashoffset = String(DWELL_CIRCUMFERENCE * (1 - dwellProgress));
 
+      const cooldownOk = detection.timestampMs - airDwellFiredAtMs >= DWELL_COOLDOWN_MS;
       const shouldFireDwell =
-        dwellProgress >= 1 && airDwellFiredForEl !== uiTarget && !frame.isPinching;
+        dwellProgress >= 1 && airDwellFiredForEl !== uiTarget && !frame.isPinching && cooldownOk;
       if (frame.pinchJustStarted || shouldFireDwell) {
         audio.unlock();
         audio.playUiClick();
         airDwellFiredForEl = uiTarget;
+        airDwellFiredAtMs = detection.timestampMs;
         airDwellRing.style.strokeDashoffset = String(DWELL_CIRCUMFERENCE);
         uiTarget.click();
         return;
       }
     }
 
-    // 5. Explode by hand (ONLY in Explore mode, never while holding a part or in LEGO Assembly)
-    if (handExplodeEnabled && currentMode === 'explore' && !frame.isPinching && !labScene.isHoldingPart) {
+    // 5. Explode by hand (explicit opt-in + guarded against swipes, UI hover, dragging & LEGO mode)
+    if (
+      handExplodeEnabled &&
+      currentMode === 'explore' &&
+      !frame.isPinching &&
+      !frame.isFastHorizontalMove &&
+      !labScene.isHoldingPart &&
+      !uiTarget
+    ) {
       const smoothExplode = explodeFilter.filter(frame.explodeFactor, tSec);
       labScene.setExplodeFactor(smoothExplode);
       audio.playExplodeTick(smoothExplode);
     }
 
-    // 6. Drive 3D scene pointer/grab/rotate (strictly NO passive zoom)
+    // 6. Drive 3D scene pointer/grab/rotate (strictly zero passive zoom)
     const isOverUi = Boolean(
       uiTarget ||
-        document.elementFromPoint(cx, cy)?.closest('.part-drawer, .dock, .hud-top, .assembly-hud, .zoom-rail'),
+        document.elementFromPoint(cx, cy)?.closest('.part-drawer, .dock, .hud-top, .assembly-hud, .zoom-rail, .hand-settings'),
     );
     if (!isOverUi || frame.isPinching || labScene.isHoldingPart) {
-      labScene.updateHandHover(targetSelection);
+      labScene.updateHandHover(pickPoint);
       const outcome = labScene.handleHandInteraction({
         cursorPoint: smoothCursor,
-        selectionPoint: targetSelection,
+        selectionPoint: pickPoint,
         isPinching: frame.isPinching,
         pinchJustStarted: frame.pinchJustStarted,
         pinchJustEnded: frame.pinchJustEnded,
@@ -685,8 +778,13 @@ function wireControls(): void {
   btnCamera.addEventListener('click', async () => {
     audio.unlock();
     audio.playUiClick();
-    if (handTracker.isRunning) {
+    if (handTracker.isRunning || handTracker.isStarting) {
+      if (handLossTimer !== null) {
+        window.clearTimeout(handLossTimer);
+        handLossTimer = null;
+      }
       handTracker.stop();
+      handSettingsPanel.classList.add('hidden');
       cameraWidget.classList.add('hidden');
       airCursor.classList.add('hidden');
       twoHandZoomHud.classList.add('hidden');
@@ -698,6 +796,45 @@ function wireControls(): void {
     if (!ok) {
       btnHandExplode.classList.add('hidden');
     }
+  });
+
+  // Hand navigation calibration controls
+  btnHandSettings.addEventListener('click', () => {
+    audio.playUiClick();
+    handSettingsPanel.classList.toggle('hidden');
+  });
+  btnCloseHandSettings.addEventListener('click', () => {
+    handSettingsPanel.classList.add('hidden');
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-smooth-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.smoothPreset as CursorSmoothingPreset;
+      const opts = CURSOR_FILTER_PRESETS[preset];
+      if (!opts) return;
+      cursorFilter.setParameters(opts.minCutoff, opts.beta, opts.dCutoff);
+      document.querySelectorAll('[data-smooth-preset]').forEach((el) => el.classList.remove('active'));
+      btn.classList.add('active');
+      audio.playUiClick();
+      showToast(`Suavização do cursor: ${btn.textContent}`, 1800);
+    });
+  });
+  handMarginSlider.addEventListener('input', () => {
+    const pct = Number(handMarginSlider.value);
+    handActiveMargin = pct / 100;
+    handMarginVal.textContent = `${pct}%`;
+    handTracker.setActiveMargin(handActiveMargin);
+  });
+  handRotSpeedSlider.addEventListener('input', () => {
+    const mult = Number(handRotSpeedSlider.value) / 100;
+    handRotSpeedVal.textContent = `${mult.toFixed(1).replace('.', ',')}×`;
+    labScene.setRotationSpeed(mult);
+  });
+  btnHandMirror.addEventListener('click', () => {
+    handMirrorEnabled = !handMirrorEnabled;
+    handTracker.setMirror(handMirrorEnabled);
+    btnHandMirror.classList.toggle('active', handMirrorEnabled);
+    btnHandMirror.setAttribute('aria-pressed', String(handMirrorEnabled));
+    audio.playUiClick();
   });
 
   // Explicit air-friendly camera zoom controls
@@ -797,10 +934,11 @@ function wireControls(): void {
     audio.playUiClick();
     handExplodeEnabled = !handExplodeEnabled;
     btnHandExplode.classList.toggle('active', handExplodeEnabled);
+    btnHandExplode.setAttribute('aria-pressed', String(handExplodeEnabled));
     showToast(
       handExplodeEnabled
-        ? 'Explosão pela Mão ativa — abra/feche a palma'
-        : 'Explosão pela Mão em pausa — use o slider',
+        ? 'Explosão pela Mão ATIVA — abra/feche a palma'
+        : 'Explosão pela Mão DESATIVADA — navegação estável',
       2200,
     );
   });
@@ -886,12 +1024,33 @@ function wireControls(): void {
       cancelSpeech();
       activeDrawerPart = null;
       renderPartDrawer(null);
+      handSettingsPanel.classList.add('hidden');
       labScene.setPanelOffset(false);
       labScene.selectPartById(null);
     }
     if (e.key === 'r' || e.key === 'R') labScene.resetView();
     if (e.key === '+' || e.key === '=') labScene.zoomByStep(-1.15);
     if (e.key === '-' || e.key === '_') labScene.zoomByStep(1.15);
+    if (e.key === 'c' || e.key === 'C') btnCamera.click();
+    if (e.key === 'g' || e.key === 'G') {
+      if (handTracker.isRunning) handSettingsPanel.classList.toggle('hidden');
+    }
+    if (e.key === 'v' || e.key === 'V') btnVoice.click();
+    if (e.key === 'm' || e.key === 'M') {
+      setMode(currentMode === 'explore' ? 'assembly' : 'explore');
+    }
+    if (e.key === 'e' || e.key === 'E') {
+      if (currentMode === 'explore') {
+        labScene.setExplodeFactor(labScene.getExplodeFactor() > 0.5 ? 0 : 1);
+      }
+    }
+    if (e.key === 'h' || e.key === 'H') {
+      if (currentMode === 'assembly') btnAssemblyHint.click();
+    }
+    if (e.key === ' ') {
+      e.preventDefault();
+      if (!btnToggleAnim.classList.contains('hidden')) btnToggleAnim.click();
+    }
   });
 
   window.addEventListener('beforeunload', () => {

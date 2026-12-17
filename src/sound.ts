@@ -218,6 +218,27 @@ export class LabAudioEngine {
     osc.stop(t + 0.24);
   }
 
+  /** Gentle muted low cue when dropping an out-of-order piece in Step-by-Step mode */
+  public playStepError(): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    [240, 190].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = t + i * 0.085;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.04, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.11);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.12);
+    });
+  }
+
   /** Warm major-9th arpeggio celebrating 100% assembly completion */
   public playComplete(): void {
     const ctx = this.ready();

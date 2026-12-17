@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assignPersistentHands,
   CAMERA_ZOOM_LIMITS,
   computeHandOpenness,
   computeHandScale,
+  computePalmCenter,
   computePinchRatio,
   computeTwoHandZoomDistance,
   evaluateHorizontalSwipe,
@@ -10,6 +12,7 @@ import {
   HandGestureAnalyzer,
   isoDist,
   mapOpennessToExplode,
+  remapCameraActiveArea,
   type Landmark,
 } from '../src/hand-gestures.ts';
 
@@ -237,5 +240,68 @@ describe('horizontal swipe, holding-part lock, and 1200ms cooldown', () => {
     analyzer.update(makeSyntheticHand({ cx: 0.30, open: 1.0 }), 1660, aspect);
     const swipe2 = analyzer.update(makeSyntheticHand({ cx: 0.70, open: 1.0 }), 1800, aspect);
     expect(swipe2.swipe).toBe('prev');
+  });
+});
+
+describe('persistent hand identity and active-area reach mapping', () => {
+  it('prevents hand swapping when MediaPipe reverses array order mid-interaction', () => {
+    const handLeft = makeSyntheticHand({ cx: 0.25, cy: 0.5, scale: 0.22 });
+    const handRight = makeSyntheticHand({ cx: 0.75, cy: 0.5, scale: 0.18 });
+    const aspect = 4 / 3;
+
+    // Initial assignment selects larger (left) hand as primary
+    const first = assignPersistentHands([handRight, handLeft], null, null, aspect);
+    const pCenter = computePalmCenter(first.primary);
+    const sCenter = computePalmCenter(first.secondary!);
+    expect(pCenter.x).toBeLessThan(0.4);
+    expect(sCenter.x).toBeGreaterThan(0.6);
+
+    // Move hands slightly and flip detection array order [handRightMoved, handLeftMoved]
+    const handLeftMoved = makeSyntheticHand({ cx: 0.28, cy: 0.51, scale: 0.17 });
+    const handRightMoved = makeSyntheticHand({ cx: 0.72, cy: 0.49, scale: 0.24 });
+    const second = assignPersistentHands([handRightMoved, handLeftMoved], pCenter, sCenter, aspect);
+    expect(computePalmCenter(second.primary).x).toBeCloseTo(0.28, 1);
+    expect(computePalmCenter(second.secondary!).x).toBeCloseTo(0.72, 1);
+  });
+
+  it('remaps inner webcam active area to full [0..1] screen edges safely', () => {
+    expect(remapCameraActiveArea({ x: 0.1, y: 0.9 }, 0.1)).toEqual({ x: 0, y: 1 });
+    expect(remapCameraActiveArea({ x: 0.5, y: 0.5 }, 0.12)).toEqual({ x: 0.5, y: 0.5 });
+    expect(remapCameraActiveArea({ x: 0.02, y: 0.98 }, 0.12)).toEqual({ x: 0, y: 1 });
+    expect(remapCameraActiveArea({ x: 0.25, y: 0.75 }, 0)).toEqual({ x: 0.25, y: 0.75 });
+  });
+
+  it('flags fast horizontal motion so explodeFactor does not spike during swipes', () => {
+    const analyzer = new HandGestureAnalyzer();
+    const aspect = 4 / 3;
+    analyzer.update(makeSyntheticHand({ cx: 0.25, open: 1.0 }), 0, aspect);
+    const fast = analyzer.update(makeSyntheticHand({ cx: 0.52, open: 1.0 }), 140, aspect);
+    expect(fast.isFastHorizontalMove).toBe(true);
+  });
+
+  it('switches cleanly from pointing to rotate to 2-hand zoom and back without stale states', () => {
+    const analyzer = new HandGestureAnalyzer();
+    const aspect = 4 / 3;
+
+    const p1 = analyzer.updateMulti([makeSyntheticHand({ cx: 0.4, pinchDistFactor: 0.7 })], 0, aspect);
+    expect(p1.state).toBe('pointing');
+
+    const p2 = analyzer.updateMulti([makeSyntheticHand({ cx: 0.4, pinchDistFactor: 0.2 })], 40, aspect);
+    expect(p2.state).toBe('rotating-model');
+    expect(p2.pinchJustStarted).toBe(true);
+
+    const p3 = analyzer.updateMulti([
+      makeSyntheticHand({ cx: 0.35, pinchDistFactor: 0.2 }),
+      makeSyntheticHand({ cx: 0.65, pinchDistFactor: 0.2 }),
+    ], 80, aspect);
+    expect(p3.state).toBe('two-hand-zoom');
+
+    const p4 = analyzer.updateMulti([
+      makeSyntheticHand({ cx: 0.35, pinchDistFactor: 0.72 }),
+      makeSyntheticHand({ cx: 0.65, pinchDistFactor: 0.72 }),
+    ], 120, aspect);
+    expect(p4.state).toBe('pointing');
+    expect(p4.twoHandZoom.justEnded).toBe(true);
+    expect(p4.pinchJustStarted).toBe(false);
   });
 });

@@ -28,6 +28,7 @@
         </svg>
         <span class="air-cursor-ring"></span>
         <span class="air-cursor-dot"></span>
+        <span id="air-cursor-badge" class="air-cursor-badge hidden"></span>
       </div>
 
       <!-- Two-Hand Zoom Visual Bar (Top-Center when pinching with 2 hands) -->
@@ -201,8 +202,9 @@
       <!-- Toast Notification -->
       <div id="toast" class="toast glass hidden" role="status" aria-live="polite"></div>
 
-      <!-- Corner Circular Camera Preview -->
+      <!-- Corner Circular Camera Preview + Calibration Toggle -->
       <div id="camera-widget" class="camera-widget hidden" aria-label="Pré-visualização da câmara">
+        <button id="btn-hand-settings" class="cam-gear-btn" title="Calibrar navegação da mão (G)" aria-label="Definições de gestos" data-air-interactive>⚙</button>
         <canvas id="camera-preview" width="160" height="160"></canvas>
         <div class="camera-ring" id="camera-ring"></div>
         <div class="camera-meta glass">
@@ -210,6 +212,40 @@
           <span id="camera-status-text">A iniciar...</span>
         </div>
       </div>
+
+      <!-- Collapsible Hand Navigation Calibration & Live Diagnostics Panel -->
+      <aside id="hand-settings-panel" class="hand-settings glass hidden" aria-label="Calibração da navegação da mão">
+        <div class="hs-header">
+          <h3>Navegação por Mão</h3>
+          <button id="btn-close-hand-settings" class="btn-icon-sm" aria-label="Fechar calibração">✕</button>
+        </div>
+        <div class="hs-group">
+          <span class="hs-label">Suavização do cursor</span>
+          <div class="hs-presets" role="group" aria-label="Suavização">
+            <button class="hs-preset-btn" data-smooth-preset="smooth">Suave</button>
+            <button class="hs-preset-btn active" data-smooth-preset="balanced">Equilibrada</button>
+            <button class="hs-preset-btn" data-smooth-preset="responsive">Rápida</button>
+          </div>
+        </div>
+        <div class="hs-group">
+          <label class="hs-label-row" for="hand-margin-slider">
+            <span>Área útil da câmara</span>
+            <span id="hand-margin-val" class="mono">11%</span>
+          </label>
+          <input id="hand-margin-slider" type="range" min="0" max="22" value="11" step="1" />
+        </div>
+        <div class="hs-group">
+          <label class="hs-label-row" for="hand-rotspeed-slider">
+            <span>Velocidade de rotação</span>
+            <span id="hand-rotspeed-val" class="mono">1,0×</span>
+          </label>
+          <input id="hand-rotspeed-slider" type="range" min="50" max="180" value="100" step="10" />
+        </div>
+        <div class="hs-toggles">
+          <button id="btn-hand-mirror" class="btn-chip active" aria-pressed="true">Espelhar câmara</button>
+        </div>
+        <div class="hs-diag mono" id="hand-diag">FPS: — · Latência: — ms</div>
+      </aside>
 
       <!-- Bottom Control Dock -->
       <footer class="hud-bottom">
@@ -229,7 +265,7 @@
             <input id="explode-slider" type="range" min="0" max="100" value="0" step="1" />
           </div>
 
-          <button id="btn-hand-explode" class="btn-chip active hidden" title="Controlar vista explodida abrindo e fechando a mão (desativado na Montagem LEGO)" data-air-interactive>
+          <button id="btn-hand-explode" class="btn-chip hidden" aria-pressed="false" title="Controlar vista explodida abrindo e fechando a mão (desativado na Montagem LEGO)" data-air-interactive>
             Explosão pela Mão
           </button>
 

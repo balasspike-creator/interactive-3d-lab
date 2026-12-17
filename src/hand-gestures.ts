@@ -1,9 +1,11 @@
 /**
  * Pure hand gesture recognition module (no DOM, no Three.js dependencies).
- * - Zero passive handScale zoom (pointing/pinching/rotating/assembling NEVER changes camera zoom).
- * - Explicit, symmetric, 100% reversible 2-hand pinch zoom (hard clamped [4.4..13.5]).
- * - Strict conflict-free interaction state machine.
- * - Horizontal open-hand swipe with 1200ms cooldown (blocked while holding a part).
+ * - Persistent hand identity matching (prevents MediaPipe index swaps during 2-hand tracking)
+ * - Active-area reach remapping so hand reaches every screen corner effortlessly
+ * - Zero passive handScale zoom (pointing/pinching/rotating/assembling NEVER changes camera zoom)
+ * - Explicit, symmetric, 100% reversible 2-hand pinch zoom (hard clamped [4.4..13.5])
+ * - Live drag midpoint vs pre-pinch anchor lock for pinpoint selection & smooth dragging
+ * - Horizontal open-hand swipe with 1200ms cooldown (blocked while holding a part)
  */
 
 import type { HandInteractionState, SwipeDirection } from './types.ts';
@@ -42,10 +44,14 @@ export const GESTURE_THRESHOLDS = {
   swipeMinSpeed: 0.85,
   swipeCooldownMs: 1200,
   swipeWindowMs: 220,
+  /** Fast horizontal velocity threshold (suppresses accidental explode during swipes) */
+  fastMoveSpeedThreshold: 0.52,
   /** Minimum valid 2-hand separation to prevent division blowup */
   twoHandMinSpan: 0.06,
   /** Gentle deadzone around 1.0 for 2-hand pinch zoom stability */
   twoHandZoomDeadzone: 0.03,
+  /** Default camera active margin so hand reaches screen corners comfortably */
+  defaultActiveMargin: 0.11,
 } as const;
 
 export interface Point2D {
@@ -64,24 +70,24 @@ export interface SingleHandState {
   pinchJustStarted: boolean;
   pinchJustEnded: boolean;
   anchorLocked: boolean;
+  /** Index fingertip mapped into screen [0..1] */
   cursorPoint: Point2D;
+  /** Thumb/index midpoint mapped into screen [0..1] (steadier during active pinch drags) */
+  pinchMidpoint: Point2D;
+  /** Anchor-locked selection point [0..1] (frozen once pinchRatio < 0.50 before pinch) */
   selectionPoint: Point2D;
   openness: number;
   explodeFactor: number;
-  pinchMidpoint: Point2D;
+  palmCenter: Point2D;
 }
 
 export interface TwoHandZoomState {
   active: boolean;
   justStarted: boolean;
   justEnded: boolean;
-  /** Current isotropic distance between both pinch midpoints */
   distance: number;
-  /** Baseline distance when both hands began pinching */
   baselineDistance: number;
-  /** Symmetric ratio (current / baseline; > 1 means spreading apart = zoom IN) */
   ratio: number;
-  /** Normalized progress indicator in [0..1] for visual distance HUD bar */
   barLevel: number;
   midpoint: Point2D;
 }
@@ -89,27 +95,47 @@ export interface TwoHandZoomState {
 export interface GestureFrame {
   state: HandInteractionState;
   handCount: number;
-  /** Primary hand (when 1+ hands visible) */
   handScale: number;
   pinchRatio: number;
   isPinching: boolean;
   pinchJustStarted: boolean;
   pinchJustEnded: boolean;
   anchorLocked: boolean;
-  /** Live index fingertip [0..1] (for dragging / rotating / cursor) */
+  /** Active cursor point (uses pinchMidpoint while pinched, indexTip while pointing) */
   cursorPoint: Point2D;
-  /** Anchor-locked selection point [0..1] (frozen once pinchRatio < 0.50) */
+  /** Anchor-locked selection point [0..1] for precise click/pick */
   selectionPoint: Point2D;
-  /** Raw hand openness in [0..1] */
+  /** True when palm is moving fast horizontally (used to avoid accidental explode spikes) */
+  isFastHorizontalMove: boolean;
   openness: number;
-  /** Openness mapped continuously to explodeFactor [0..1] with end-stop hysteresis */
   explodeFactor: number;
   /** Always 0 for single-hand interactions so zoom never drifts accidentally */
   zoomDelta: number;
-  /** Explicit symmetric two-hand pinch zoom state */
   twoHandZoom: TwoHandZoomState;
-  /** Horizontal open-hand swipe direction if triggered on this frame */
   swipe: SwipeDirection | null;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0.5;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+/**
+ * Remaps normalized camera coordinates [margin .. 1 - margin] to full screen [0 .. 1].
+ * Lets the user reach buttons on screen edges/corners without their hand exiting the webcam.
+ */
+export function remapCameraActiveArea(point: Point2D, margin: number): Point2D {
+  const safeMargin = Math.max(0, Math.min(0.28, Number.isFinite(margin) ? margin : 0));
+  if (safeMargin === 0) {
+    return { x: clamp01(point.x), y: clamp01(point.y) };
+  }
+  const span = 1 - safeMargin * 2;
+  return {
+    x: clamp01((point.x - safeMargin) / span),
+    y: clamp01((point.y - safeMargin) / span),
+  };
 }
 
 export function isoDist(a: Landmark | Point2D, b: Landmark | Point2D, aspect: number): number {
@@ -132,16 +158,20 @@ export function computePinchMidpoint(landmarks: readonly Landmark[]): Point2D {
   const thumb = landmarks[4] ?? { x: 0.5, y: 0.5 };
   const index = landmarks[8] ?? { x: 0.5, y: 0.5 };
   return {
-    x: Math.max(0, Math.min(1, (thumb.x + index.x) * 0.5)),
-    y: Math.max(0, Math.min(1, (thumb.y + index.y) * 0.5)),
+    x: clamp01((thumb.x + index.x) * 0.5),
+    y: clamp01((thumb.y + index.y) * 0.5),
   };
+}
+
+export function computePalmCenter(landmarks: readonly Landmark[]): Point2D {
+  if (landmarks.length < 18) return { x: 0.5, y: 0.5 };
+  const x = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[13].x + landmarks[17].x) / 5;
+  const y = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[13].y + landmarks[17].y) / 5;
+  return { x: clamp01(x), y: clamp01(y) };
 }
 
 /**
  * Computes a reversible, symmetric, clamped camera distance for 2-hand pinch zoom.
- * Spreading hands apart (currentSpan > startSpan) decreases distance (zoom IN).
- * Bringing hands together (currentSpan < startSpan) increases distance (zoom OUT).
- * Returning currentSpan == startSpan restores the exact startDistance with zero drift!
  */
 export function computeTwoHandZoomDistance(
   startDistance: number,
@@ -165,14 +195,10 @@ export function computeTwoHandZoomDistance(
     return Math.max(minDistance, Math.min(maxDistance, startDistance));
   }
 
-  // Exact inverse proportion: doubling hand span halves camera distance (symmetric & reversible)
   const target = startDistance / ratio;
   return Math.max(minDistance, Math.min(maxDistance, target));
 }
 
-/**
- * Estimates hand openness in [0..1] using scale- and rotation-invariant isotropic distances.
- */
 export function computeHandOpenness(landmarks: readonly Landmark[], aspect: number): number {
   if (landmarks.length < 21) return 0;
   const handScale = computeHandScale(landmarks, aspect);
@@ -194,10 +220,6 @@ export function computeHandOpenness(landmarks: readonly Landmark[], aspect: numb
   return Math.max(0, Math.min(1, norm));
 }
 
-/**
- * Maps openness [0..1] continuously to explodeFactor [0..1] with hysteresis deadzones
- * at both ends so the model locks firmly at 0% (assembled) and 100% (exploded).
- */
 export function mapOpennessToExplode(
   openness: number,
   state?: ExplodeHysteresisState,
@@ -231,10 +253,6 @@ export function mapOpennessToExplode(
   return Math.max(0, Math.min(1, t));
 }
 
-/**
- * Evaluates whether a displacement (dx, dy) over dtMs constitutes a strictly horizontal swipe.
- * Rule: |dx| * aspect > |dy| * 1.75
- */
 export function evaluateHorizontalSwipe(
   dx: number,
   dy: number,
@@ -267,16 +285,18 @@ class SingleHandTracker {
   private anchorPoint: Point2D = { x: 0.5, y: 0.5 };
   private explodeState: ExplodeHysteresisState = { lockedAt: 'zero' };
 
-  public update(landmarks: readonly Landmark[], aspect: number): SingleHandState {
+  public update(
+    landmarks: readonly Landmark[],
+    aspect: number,
+    activeMargin: number,
+  ): SingleHandState {
     const handScale = computeHandScale(landmarks, aspect);
     const pinchRatio = computePinchRatio(landmarks, aspect);
-    const pinchMidpoint = computePinchMidpoint(landmarks);
+    const palmCenter = computePalmCenter(landmarks);
 
-    const indexTip = landmarks[8] ?? { x: 0.5, y: 0.5, z: 0 };
-    const cursorPoint: Point2D = {
-      x: Math.max(0, Math.min(1, indexTip.x)),
-      y: Math.max(0, Math.min(1, indexTip.y)),
-    };
+    const rawIndex = landmarks[8] ?? { x: 0.5, y: 0.5, z: 0 };
+    const cursorPoint = remapCameraActiveArea({ x: rawIndex.x, y: rawIndex.y }, activeMargin);
+    const pinchMidpoint = remapCameraActiveArea(computePinchMidpoint(landmarks), activeMargin);
 
     // Pre-Pinch Anchor Lock (< 0.50) freezes selectionPoint before pinch engages
     const wasAnchorLocked = this.anchorLocked;
@@ -319,10 +339,11 @@ class SingleHandTracker {
       pinchJustEnded: wasPinching && !this.pinching,
       anchorLocked: this.anchorLocked,
       cursorPoint,
+      pinchMidpoint,
       selectionPoint,
       openness,
       explodeFactor,
-      pinchMidpoint,
+      palmCenter,
     };
   }
 
@@ -337,13 +358,57 @@ class SingleHandTracker {
 export interface MultiHandOptions {
   /** True when the scene is currently dragging a 3D part (blocks swipe and model rotation) */
   isHoldingPart?: boolean;
-  /** True when in Guided Assembly mode (suppresses accidental swipe if desired) */
+  /** True when in Guided Assembly mode */
   isAssemblyMode?: boolean;
+  /** Active camera margin [0..0.28] to map inner camera area to full screen */
+  activeMargin?: number;
+}
+
+/**
+ * Matches newly detected hands to previous primary/secondary centers so MediaPipe
+ * detection-order flips NEVER swap hand identities mid-pinch or mid-zoom.
+ */
+export function assignPersistentHands(
+  validHands: ReadonlyArray<readonly Landmark[]>,
+  prevPrimary: Point2D | null,
+  prevSecondary: Point2D | null,
+  aspect: number,
+): { primary: readonly Landmark[]; secondary: readonly Landmark[] | null } {
+  if (validHands.length === 1) {
+    return { primary: validHands[0], secondary: null };
+  }
+
+  const a = validHands[0];
+  const b = validHands[1];
+  const ca = computePalmCenter(a);
+  const cb = computePalmCenter(b);
+
+  if (prevPrimary && prevSecondary) {
+    const stayCost = isoDist(ca, prevPrimary, aspect) + isoDist(cb, prevSecondary, aspect);
+    const swapCost = isoDist(cb, prevPrimary, aspect) + isoDist(ca, prevSecondary, aspect);
+    return swapCost < stayCost
+      ? { primary: b, secondary: a }
+      : { primary: a, secondary: b };
+  }
+
+  if (prevPrimary) {
+    return isoDist(cb, prevPrimary, aspect) < isoDist(ca, prevPrimary, aspect)
+      ? { primary: b, secondary: a }
+      : { primary: a, secondary: b };
+  }
+
+  // Fresh 2-hand entry: pick the larger (closer/dominant) hand as primary
+  return computeHandScale(b, aspect) > computeHandScale(a, aspect)
+    ? { primary: b, secondary: a }
+    : { primary: a, secondary: b };
 }
 
 export class HandGestureAnalyzer {
   private readonly primaryHand = new SingleHandTracker();
   private readonly secondaryHand = new SingleHandTracker();
+
+  private prevPrimaryPalm: Point2D | null = null;
+  private prevSecondaryPalm: Point2D | null = null;
 
   private palmHistory: PalmSample[] = [];
   private lastSwipeMs = -Infinity;
@@ -351,9 +416,6 @@ export class HandGestureAnalyzer {
   private twoHandActive = false;
   private twoHandBaselineDist = 0;
 
-  /**
-   * Single-hand convenience update (kept clean for focused unit tests).
-   */
   public update(
     landmarks: readonly Landmark[],
     timestampMs: number,
@@ -363,15 +425,13 @@ export class HandGestureAnalyzer {
     return this.updateMulti([landmarks], timestampMs, aspect, options);
   }
 
-  /**
-   * Full multi-hand update supporting explicit 2-hand pinch zoom + single-hand state machine.
-   */
   public updateMulti(
     hands: ReadonlyArray<readonly Landmark[]>,
     timestampMs: number,
     aspect = 4 / 3,
     options?: MultiHandOptions,
   ): GestureFrame {
+    const activeMargin = options?.activeMargin ?? 0;
     const validHands = hands.filter((h) => h.length >= 21);
     const emptyZoom: TwoHandZoomState = {
       active: false,
@@ -385,11 +445,7 @@ export class HandGestureAnalyzer {
     };
 
     if (validHands.length === 0) {
-      this.primaryHand.reset();
-      this.secondaryHand.reset();
-      this.palmHistory.length = 0;
-      this.twoHandActive = false;
-      this.twoHandBaselineDist = 0;
+      this.reset();
       return {
         state: 'idle',
         handCount: 0,
@@ -401,6 +457,7 @@ export class HandGestureAnalyzer {
         anchorLocked: false,
         cursorPoint: { x: 0.5, y: 0.5 },
         selectionPoint: { x: 0.5, y: 0.5 },
+        isFastHorizontalMove: false,
         openness: 0,
         explodeFactor: 0,
         zoomDelta: 0,
@@ -409,25 +466,39 @@ export class HandGestureAnalyzer {
       };
     }
 
-    // Order hands consistently left-to-right only when tracking two hands prevents swaps
-    const h0 = validHands[0];
-    const h1 = validHands[1];
+    // Persistent hand identity lock (zero mid-frame hand swapping!)
+    const assigned = assignPersistentHands(
+      validHands,
+      this.prevPrimaryPalm,
+      this.prevSecondaryPalm,
+      aspect,
+    );
 
-    const s0 = this.primaryHand.update(h0, aspect);
+    const s0 = this.primaryHand.update(assigned.primary, aspect, activeMargin);
+    this.prevPrimaryPalm = s0.palmCenter;
+
     let s1: SingleHandState | null = null;
-    if (h1) {
-      s1 = this.secondaryHand.update(h1, aspect);
+    if (assigned.secondary) {
+      s1 = this.secondaryHand.update(assigned.secondary, aspect, activeMargin);
+      this.prevSecondaryPalm = s1.palmCenter;
     } else {
       this.secondaryHand.reset();
+      this.prevSecondaryPalm = null;
     }
 
-    // Check explicit 2-hand simultaneous pinch zoom
+    // Use steadier pinchMidpoint when actively pinched; index fingertip when pointing
+    const activeCursorPoint = s0.isPinching ? s0.pinchMidpoint : s0.cursorPoint;
+
+    // 1. Explicit 2-hand simultaneous pinch zoom
     const bothPinching = Boolean(s1 && s0.isPinching && s1.isPinching);
     const wasTwoHandActive = this.twoHandActive;
     let twoHandZoom: TwoHandZoomState = emptyZoom;
 
     if (bothPinching && s1) {
-      const span = isoDist(s0.pinchMidpoint, s1.pinchMidpoint, aspect);
+      // Measure true raw pinch midpoint distance in camera aspect space (independent of margin clamp!)
+      const rawMid0 = computePinchMidpoint(assigned.primary);
+      const rawMid1 = computePinchMidpoint(assigned.secondary!);
+      const span = isoDist(rawMid0, rawMid1, aspect);
       const midpoint: Point2D = {
         x: (s0.pinchMidpoint.x + s1.pinchMidpoint.x) * 0.5,
         y: (s0.pinchMidpoint.y + s1.pinchMidpoint.y) * 0.5,
@@ -464,8 +535,9 @@ export class HandGestureAnalyzer {
         pinchJustStarted: false,
         pinchJustEnded: false,
         anchorLocked: true,
-        cursorPoint: s0.cursorPoint,
+        cursorPoint: activeCursorPoint,
         selectionPoint: s0.selectionPoint,
+        isFastHorizontalMove: false,
         openness: s0.openness,
         explodeFactor: s0.explodeFactor,
         zoomDelta: 0,
@@ -481,7 +553,6 @@ export class HandGestureAnalyzer {
         ...emptyZoom,
         justEnded: true,
       };
-      // Suppress false pinchJustStarted right as user lets go of one hand from 2-hand zoom
       this.palmHistory.length = 0;
       return {
         state: 'pointing',
@@ -492,8 +563,9 @@ export class HandGestureAnalyzer {
         pinchJustStarted: false,
         pinchJustEnded: false,
         anchorLocked: s0.anchorLocked,
-        cursorPoint: s0.cursorPoint,
+        cursorPoint: activeCursorPoint,
         selectionPoint: s0.selectionPoint,
+        isFastHorizontalMove: false,
         openness: s0.openness,
         explodeFactor: s0.explodeFactor,
         zoomDelta: 0,
@@ -502,11 +574,12 @@ export class HandGestureAnalyzer {
       };
     }
 
-    // Horizontal open-hand swipe detection (blocked while pinching or holding a part)
+    // 2. Palm speed & horizontal open-hand swipe detection
     let swipe: SwipeDirection | null = null;
+    let isFastHorizontalMove = false;
     const isHoldingPart = Boolean(options?.isHoldingPart);
-    const palmX = (h0[0].x + h0[5].x + h0[9].x + h0[13].x + h0[17].x) / 5;
-    const palmY = (h0[0].y + h0[5].y + h0[9].y + h0[13].y + h0[17].y) / 5;
+    const palmX = s0.palmCenter.x;
+    const palmY = s0.palmCenter.y;
 
     if (s0.isPinching || isHoldingPart || s0.openness < GESTURE_THRESHOLDS.swipeOpennessMin) {
       this.palmHistory.length = 0;
@@ -517,22 +590,25 @@ export class HandGestureAnalyzer {
         this.palmHistory.shift();
       }
 
-      if (
-        this.palmHistory.length >= 2 &&
-        timestampMs - this.lastSwipeMs >= GESTURE_THRESHOLDS.swipeCooldownMs
-      ) {
+      if (this.palmHistory.length >= 2) {
         const oldest = this.palmHistory[0];
         const dtMs = timestampMs - oldest.timeMs;
-        const candidate = evaluateHorizontalSwipe(
-          palmX - oldest.x,
-          palmY - oldest.y,
-          dtMs,
-          aspect,
-        );
-        if (candidate !== null) {
-          swipe = candidate;
-          this.lastSwipeMs = timestampMs;
-          this.palmHistory.length = 0;
+        if (dtMs > 0) {
+          const speedH = (Math.abs(palmX - oldest.x) * aspect) / (dtMs / 1000);
+          isFastHorizontalMove = speedH >= GESTURE_THRESHOLDS.fastMoveSpeedThreshold;
+        }
+        if (timestampMs - this.lastSwipeMs >= GESTURE_THRESHOLDS.swipeCooldownMs) {
+          const candidate = evaluateHorizontalSwipe(
+            palmX - oldest.x,
+            palmY - oldest.y,
+            dtMs,
+            aspect,
+          );
+          if (candidate !== null) {
+            swipe = candidate;
+            this.lastSwipeMs = timestampMs;
+            this.palmHistory.length = 0;
+          }
         }
       }
     }
@@ -555,11 +631,11 @@ export class HandGestureAnalyzer {
       pinchJustStarted: s0.pinchJustStarted,
       pinchJustEnded: s0.pinchJustEnded,
       anchorLocked: s0.anchorLocked,
-      cursorPoint: s0.cursorPoint,
+      cursorPoint: activeCursorPoint,
       selectionPoint: s0.selectionPoint,
+      isFastHorizontalMove,
       openness: s0.openness,
       explodeFactor: s0.explodeFactor,
-      // Single-hand zoom is strictly disabled to prevent accidental zoom-in lockups
       zoomDelta: 0,
       twoHandZoom,
       swipe,
@@ -569,9 +645,10 @@ export class HandGestureAnalyzer {
   public reset(): void {
     this.primaryHand.reset();
     this.secondaryHand.reset();
+    this.prevPrimaryPalm = null;
+    this.prevSecondaryPalm = null;
     this.palmHistory.length = 0;
     this.twoHandActive = false;
     this.twoHandBaselineDist = 0;
-    // Preserve lastSwipeMs across brief hand dropouts so cooldown cannot be bypassed
   }
 }

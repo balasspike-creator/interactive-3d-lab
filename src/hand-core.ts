@@ -1,10 +1,12 @@
 /**
  * Decoupled webcam + MediaPipe HandLandmarker controller (~28 FPS).
- * - numHands: 2 to support symmetric 2-hand pinch zoom
+ * - numHands: 2 with persistent preview rendering & active-area boundary overlay
+ * - Async session cancellation guard (stopping while loading cleanly releases camera!)
+ * - Deduplicated onStateChange events (zero 28 FPS DOM churn)
+ * - Live performance diagnostics callback (FPS, latency ms, backend, WASM source)
  * - Front camera 480x360 with { video: true } fallback
  * - CDN WASM + local public/mediapipe/wasm/ fallback
  * - GPU -> CPU delegate fallback
- * - Circular corner preview canvas with dual hand skeletons & zoom bridge line
  * - Screen Wake Lock API while camera tracking is active
  */
 
@@ -30,15 +32,23 @@ const HAND_CONNECTIONS: ReadonlyArray<[number, number]> = [
 ];
 
 export interface HandDetectionResult {
-  /** Mirrored landmark arrays for up to 2 detected hands */
   hands: Landmark[][];
   timestampMs: number;
   aspect: number;
 }
 
+export interface HandDiagnostics {
+  fps: number;
+  latencyMs: number;
+  handCount: number;
+  delegate: 'GPU' | 'CPU' | null;
+  wasmSource: 'CDN' | 'local' | null;
+}
+
 export interface HandTrackerCallbacks {
   onLandmarks: (result: HandDetectionResult | null) => void;
   onStateChange: (state: TrackingState, message: string) => void;
+  onDiagnostics?: (stats: HandDiagnostics) => void;
 }
 
 export class HandTrackerCore {
@@ -54,13 +64,24 @@ export class HandTrackerCore {
 
   private running = false;
   private starting = false;
+  private sessionSeq = 0;
   private timerId: number | null = null;
   private lastVideoTime = -1;
   private lastDetectMs = 0;
-  private hasHandCurrently = false;
+
+  private lastEmittedState: TrackingState = 'idle';
+  private lastEmittedHandCount = -1;
+
   private latestHands: Landmark[][] = [];
   private latestPinching = false;
   private latestTwoHandZoom = false;
+  private activeMargin = 0.11;
+  private mirrorVideo = true;
+
+  // Diagnostics tracking
+  private frameCounter = 0;
+  private statsWindowStartMs = 0;
+  private latencyEmaMs = 0;
 
   private wakeLock: WakeLockSentinel | null = null;
   private readonly boundVisibilityHandler: () => void;
@@ -87,6 +108,10 @@ export class HandTrackerCore {
     return this.running;
   }
 
+  public get isStarting(): boolean {
+    return this.starting;
+  }
+
   public get backendInfo(): string {
     if (!this.delegateUsed || !this.wasmSource) return 'Inativo';
     return `${this.delegateUsed} · 2 mãos · ${this.wasmSource}`;
@@ -97,73 +122,126 @@ export class HandTrackerCore {
     this.latestTwoHandZoom = isTwoHandZoom;
   }
 
+  public setActiveMargin(margin: number): void {
+    this.activeMargin = Math.max(0, Math.min(0.28, Number.isFinite(margin) ? margin : 0.11));
+  }
+
+  public setMirror(mirror: boolean): void {
+    this.mirrorVideo = mirror;
+  }
+
+  private emitState(state: TrackingState, message: string, handCount = 0): void {
+    if (state === this.lastEmittedState && handCount === this.lastEmittedHandCount) return;
+    this.lastEmittedState = state;
+    this.lastEmittedHandCount = handCount;
+    this.callbacks.onStateChange(state, message);
+  }
+
   public async start(): Promise<boolean> {
     if (this.running || this.starting) return this.running;
+    const mySession = ++this.sessionSeq;
     this.starting = true;
-    this.callbacks.onStateChange('loading', 'A pedir acesso à câmara...');
+    this.emitState('loading', 'A pedir acesso à câmara...', 0);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.starting = false;
-      this.callbacks.onStateChange(
+      this.emitState(
         'error',
         'A câmara não está disponível neste browser (verifique HTTPS ou localhost).',
+        0,
       );
       return false;
     }
 
+    let openedStream: MediaStream;
     try {
-      this.stream = await this.openFrontCamera();
-      this.video.srcObject = this.stream;
-      await this.video.play();
+      openedStream = await this.openFrontCamera();
     } catch (err) {
+      if (mySession !== this.sessionSeq) return false;
       this.starting = false;
       const errName = err instanceof DOMException ? err.name : '';
       if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        this.callbacks.onStateChange(
+        this.emitState(
           'denied',
           'Permissão de câmara recusada. Pode continuar com rato ou ecrã tátil.',
+          0,
         );
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-        this.callbacks.onStateChange(
+        this.emitState(
           'error',
           'Nenhuma câmara detetada. Utilize rato/toque para explorar o laboratório.',
+          0,
         );
       } else {
-        this.callbacks.onStateChange(
+        this.emitState(
           'error',
           `Falha ao iniciar câmara (${errName || 'erro'}). Pode continuar com rato/toque.`,
+          0,
         );
       }
       return false;
     }
 
+    // Cancelled while permission dialog was open -> close stream immediately
+    if (mySession !== this.sessionSeq) {
+      for (const t of openedStream.getTracks()) t.stop();
+      return false;
+    }
+
+    this.stream = openedStream;
+    this.video.srcObject = openedStream;
+    try {
+      await this.video.play();
+    } catch {
+      if (mySession !== this.sessionSeq) return false;
+      this.stopMediaStream();
+      this.starting = false;
+      this.emitState('error', 'Não foi possível reproduzir o vídeo da câmara.', 0);
+      return false;
+    }
+
+    if (mySession !== this.sessionSeq) {
+      this.stopMediaStream();
+      return false;
+    }
+
     if (!this.landmarker) {
-      this.callbacks.onStateChange('loading', 'A carregar modelo de mãos (2 mãos)...');
+      this.emitState('loading', 'A carregar modelo de mãos (2 mãos)...', 0);
       try {
         await this.initLandmarker();
       } catch (err) {
+        if (mySession !== this.sessionSeq) return false;
         this.stopMediaStream();
         this.starting = false;
         const msg = err instanceof Error ? err.message : 'erro ao inicializar';
-        this.callbacks.onStateChange(
+        this.emitState(
           'error',
           `Falha ao carregar HandLandmarker (${msg}). Verifique a ligação ou use rato/toque.`,
+          0,
         );
         return false;
       }
     }
 
+    if (mySession !== this.sessionSeq) {
+      this.stopMediaStream();
+      return false;
+    }
+
     this.running = true;
     this.starting = false;
     this.lastVideoTime = -1;
-    this.hasHandCurrently = false;
+    this.frameCounter = 0;
+    this.statsWindowStartMs = performance.now();
+    this.latencyEmaMs = 0;
     await this.acquireWakeLock();
-    this.callbacks.onStateChange('no-hand', `Câmara ativa (${this.backendInfo})`);
+    this.emitState('no-hand', `Câmara ativa (${this.backendInfo})`, 0);
     this.scheduleNextTick(0);
     return true;
   }
 
   public stop(): void {
+    this.sessionSeq++;
     this.running = false;
     this.starting = false;
     if (this.timerId !== null) {
@@ -173,12 +251,11 @@ export class HandTrackerCore {
     this.stopMediaStream();
     this.releaseWakeLock();
     this.latestHands = [];
-    this.hasHandCurrently = false;
     this.latestPinching = false;
     this.latestTwoHandZoom = false;
     this.clearPreview();
     this.callbacks.onLandmarks(null);
-    this.callbacks.onStateChange('idle', 'Gestos desativados · Rato/toque ativo');
+    this.emitState('idle', 'Gestos desativados · Rato/toque ativo', 0);
   }
 
   public dispose(): void {
@@ -201,6 +278,7 @@ export class HandTrackerCore {
           facingMode: 'user',
           width: { ideal: 480 },
           height: { ideal: 360 },
+          frameRate: { ideal: 30, max: 30 },
         },
         audio: false,
       });
@@ -265,51 +343,62 @@ export class HandTrackerCore {
       this.lastDetectMs = now;
       if (this.video.currentTime !== this.lastVideoTime) {
         this.lastVideoTime = this.video.currentTime;
+        const detectStart = performance.now();
         try {
           const result = this.landmarker.detectForVideo(this.video, now);
+          const detectMs = performance.now() - detectStart;
+          this.latencyEmaMs = this.latencyEmaMs === 0
+            ? detectMs
+            : this.latencyEmaMs * 0.85 + detectMs * 0.15;
+          this.frameCounter++;
+
           const rawHands = result.landmarks ?? [];
           const aspect =
             this.video.videoHeight > 0
               ? this.video.videoWidth / this.video.videoHeight
               : 4 / 3;
 
-          const mirroredHands: Landmark[][] = rawHands
+          const processedHands: Landmark[][] = rawHands
             .filter((hand) => hand && hand.length >= 21)
             .slice(0, 2)
             .map((hand) =>
               hand.map((lm) => ({
-                x: 1 - lm.x,
+                x: this.mirrorVideo ? 1 - lm.x : lm.x,
                 y: lm.y,
                 z: lm.z,
               })),
             );
 
-          this.latestHands = mirroredHands;
+          this.latestHands = processedHands;
 
-          if (mirroredHands.length > 0) {
-            if (!this.hasHandCurrently) {
-              this.hasHandCurrently = true;
-              this.callbacks.onStateChange(
-                'active',
-                mirroredHands.length === 2 ? '2 mãos detetadas' : 'Mão detetada',
-              );
-            } else {
-              this.callbacks.onStateChange(
-                'active',
-                mirroredHands.length === 2 ? '2 mãos · zoom ativo por pinça dupla' : `Mão ativa (${this.delegateUsed})`,
-              );
-            }
+          if (processedHands.length > 0) {
+            this.emitState(
+              'active',
+              processedHands.length === 2 ? '2 mãos detetadas' : 'Mão ativa',
+              processedHands.length,
+            );
             this.callbacks.onLandmarks({
-              hands: mirroredHands,
+              hands: processedHands,
               timestampMs: now,
               aspect,
             });
           } else {
-            if (this.hasHandCurrently) {
-              this.hasHandCurrently = false;
-              this.callbacks.onStateChange('no-hand', `A aguardar mão (${this.delegateUsed})`);
-            }
+            this.emitState('no-hand', `A aguardar mão (${this.delegateUsed})`, 0);
             this.callbacks.onLandmarks(null);
+          }
+
+          if (this.callbacks.onDiagnostics && now - this.statsWindowStartMs >= 500) {
+            const winSec = (now - this.statsWindowStartMs) / 1000;
+            const fps = Math.round(this.frameCounter / Math.max(0.1, winSec));
+            this.callbacks.onDiagnostics({
+              fps,
+              latencyMs: Math.round(this.latencyEmaMs),
+              handCount: processedHands.length,
+              delegate: this.delegateUsed,
+              wasmSource: this.wasmSource,
+            });
+            this.frameCounter = 0;
+            this.statsWindowStartMs = now;
           }
         } catch (err) {
           console.warn('HandLandmarker frame error:', err);
@@ -343,70 +432,82 @@ export class HandTrackerCore {
     ctx.arc(w / 2, h / 2, w / 2, 0, Math.PI * 2);
     ctx.clip();
 
-    ctx.translate(w, 0);
-    ctx.scale(-1, 1);
+    if (this.mirrorVideo) {
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+    }
     ctx.filter = 'contrast(1.08) brightness(0.96)';
     ctx.drawImage(this.video, sx, sy, side, side, 0, 0, w, h);
     ctx.filter = 'none';
     ctx.restore();
-
-    if (this.latestHands.length === 0) return;
-
-    const mapPoint = (lm: Landmark) => {
-      const origX = (1 - lm.x) * vw;
-      const origY = lm.y * vh;
-      const u = (origX - sx) / side;
-      const v = (origY - sy) / side;
-      return { x: (1 - u) * w, y: v * h };
-    };
 
     ctx.save();
     ctx.beginPath();
     ctx.arc(w / 2, h / 2, w / 2 - 2, 0, Math.PI * 2);
     ctx.clip();
 
-    // Draw zoom bridge line connecting both pinch points during 2-hand zoom
-    if (this.latestHands.length === 2 && this.latestTwoHandZoom) {
-      const pA = mapPoint(this.latestHands[0][8]);
-      const pB = mapPoint(this.latestHands[1][8]);
-      ctx.strokeStyle = '#34d399';
-      ctx.lineWidth = 3;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(pA.x, pA.y);
-      ctx.lineTo(pB.x, pB.y);
-      ctx.stroke();
+    // Subtle dashed safe active-area box so user knows where hand reaches screen edges
+    if (this.activeMargin > 0.01) {
+      const mx = this.activeMargin * w;
+      const my = this.activeMargin * h;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(mx, my, w - mx * 2, h - my * 2);
       ctx.setLineDash([]);
     }
 
-    this.latestHands.forEach((hand, handIdx) => {
-      const strokeColor = this.latestTwoHandZoom
-        ? '#34d399'
-        : handIdx === 0
-          ? (this.latestPinching ? '#f59e0b' : 'rgba(56, 189, 248, 0.9)')
-          : 'rgba(167, 139, 250, 0.88)';
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 1.9;
-      ctx.lineCap = 'round';
+    if (this.latestHands.length > 0) {
+      const mapPoint = (lm: Landmark) => {
+        const origX = (this.mirrorVideo ? 1 - lm.x : lm.x) * vw;
+        const origY = lm.y * vh;
+        const u = (origX - sx) / side;
+        const v = (origY - sy) / side;
+        return { x: (this.mirrorVideo ? 1 - u : u) * w, y: v * h };
+      };
 
-      for (const [a, b] of HAND_CONNECTIONS) {
-        const pa = mapPoint(hand[a]);
-        const pb = mapPoint(hand[b]);
+      if (this.latestHands.length === 2 && this.latestTwoHandZoom) {
+        const pA = mapPoint(this.latestHands[0][8]);
+        const pB = mapPoint(this.latestHands[1][8]);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([4, 3]);
         ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+        ctx.moveTo(pA.x, pA.y);
+        ctx.lineTo(pB.x, pB.y);
         ctx.stroke();
+        ctx.setLineDash([]);
       }
 
-      for (let i = 0; i < hand.length; i++) {
-        const p = mapPoint(hand[i]);
-        const isTip = i === 4 || i === 8;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, isTip ? 4 : 1.9, 0, Math.PI * 2);
-        ctx.fillStyle = isTip ? strokeColor : 'rgba(255, 255, 255, 0.85)';
-        ctx.fill();
-      }
-    });
+      this.latestHands.forEach((hand, handIdx) => {
+        const strokeColor = this.latestTwoHandZoom
+          ? '#34d399'
+          : handIdx === 0
+            ? (this.latestPinching ? '#f59e0b' : 'rgba(56, 189, 248, 0.92)')
+            : 'rgba(167, 139, 250, 0.9)';
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.9;
+        ctx.lineCap = 'round';
+
+        for (const [a, b] of HAND_CONNECTIONS) {
+          const pa = mapPoint(hand[a]);
+          const pb = mapPoint(hand[b]);
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+
+        for (let i = 0; i < hand.length; i++) {
+          const p = mapPoint(hand[i]);
+          const isTip = i === 4 || i === 8;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, isTip ? 4 : 1.8, 0, Math.PI * 2);
+          ctx.fillStyle = isTip ? strokeColor : 'rgba(255, 255, 255, 0.85)';
+          ctx.fill();
+        }
+      });
+    }
 
     ctx.restore();
   }

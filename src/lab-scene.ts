@@ -34,6 +34,7 @@ export interface LabSceneCallbacks {
   onExplodeChange: (factor: number) => void;
   onAssemblyChange: (status: AssemblyStatus) => void;
   onPartSnapped: (part: PartSpec, justCompleted: boolean) => void;
+  onOutOfOrderDrop?: (attempted: PartSpec, required: PartSpec) => void;
   onAnimationStatus: (text: string) => void;
   onCameraDistanceChange: (distance: number) => void;
 }
@@ -95,6 +96,19 @@ export class LabSceneController {
   });
   private readonly alignBeam: THREE.Line;
   private hintUntilMs = 0;
+  private hintPartId: string | null = null;
+
+  // Floor projection ring under dragged part for crisp 3D depth perception
+  private readonly dropHaloGeo = new THREE.RingGeometry(0.32, 0.44, 32);
+  private readonly dropHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.48,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  private readonly dropHalo: THREE.Mesh;
+  private readonly stageFloorY = -2.98;
 
   private activeModel: BuiltLabModel | null = null;
   private ghostMap = new Map<string, GhostEntry>();
@@ -143,6 +157,7 @@ export class LabSceneController {
   private targetModelPitch = 0;
   private currentModelYaw = 0;
   private currentModelPitch = 0;
+  private rotationSpeedMultiplier = 1.0;
 
   // Explicit 2-hand zoom baseline
   private twoHandStartDistance: number = CAMERA_ZOOM_LIMITS.defaultDistance;
@@ -216,11 +231,17 @@ export class LabSceneController {
     this.alignBeam.frustumCulled = false;
     this.alignBeam.visible = false;
 
+    this.dropHalo = new THREE.Mesh(this.dropHaloGeo, this.dropHaloMat);
+    this.dropHalo.rotation.x = -Math.PI / 2;
+    this.dropHalo.position.y = this.stageFloorY + 0.025;
+    this.dropHalo.visible = false;
+
     this.modelAnchor.add(this.guideLinesGroup);
     this.modelAnchor.add(this.ghostGroup);
     this.modelAnchor.add(this.alignBeam);
     this.modelAnchor.add(this.pulsesGroup);
     this.modelAnchor.add(this.particlesGroup);
+    this.scene.add(this.dropHalo);
     this.scene.add(this.stageGroup);
     this.scene.add(this.modelAnchor);
 
@@ -300,7 +321,7 @@ export class LabSceneController {
   }
 
   private setupStage(): void {
-    const floorY = -2.98;
+    const floorY = this.stageFloorY;
 
     const grid = new THREE.GridHelper(22, 44, 0x334155, 0x1e293b);
     grid.position.y = floorY;
@@ -493,7 +514,9 @@ export class LabSceneController {
     this.pointerDraggedPartId = null;
     this.alignedHoldPartId = null;
     this.hintUntilMs = 0;
+    this.hintPartId = null;
     this.alignBeam.visible = false;
+    this.dropHalo.visible = false;
     this.controls.enabled = true;
     this.callbacks.onSelectChange(null);
 
@@ -590,13 +613,14 @@ export class LabSceneController {
     this.callbacks.onAssemblyChange(this.assemblyTracker.getStatus(performance.now()));
   }
 
-  /** Shows a glowing alignment beam from the current step piece to its target slot. */
+  /** Shows a glowing alignment beam from the current unsnapped piece to its target slot. */
   public showAssemblyHint(): PartSpec | null {
     if (this.mode !== 'assembly' || !this.activeModel) return null;
     const next = this.assemblyTracker.getNextPart();
     if (!next) return null;
     const part = this.activeModel.parts.find((p) => p.spec.id === next.id);
     if (!part) return null;
+    this.hintPartId = part.spec.id;
     this.hintUntilMs = performance.now() + 3600;
     this.updateAlignBeam(part.object.position, part.spec.assembledPosition, 0xfbbf24);
     this.callbacks.onPartGrab(part.spec);
@@ -679,10 +703,16 @@ export class LabSceneController {
   }
 
   public endTwoHandZoom(): void {
+    if (!this.twoHandZoomActive) return;
     this.twoHandZoomActive = false;
     this.controls.enabled = true;
-    this.controls.update();
-    this.emitCameraDistance();
+    this.setCameraDistanceImmediate(this.targetCameraDistance);
+  }
+
+  public setRotationSpeed(multiplier: number): void {
+    if (Number.isFinite(multiplier)) {
+      this.rotationSpeedMultiplier = Math.max(0.4, Math.min(2.0, multiplier));
+    }
   }
 
   public zoomByStep(deltaDistance: number): void {
@@ -709,9 +739,8 @@ export class LabSceneController {
     this.targetModelPitch = 0;
     this.camera.position.copy(this.defaultCameraPos);
     this.controls.target.copy(this.defaultTarget).add(this.cameraGoalOffset);
-    this.targetCameraDistance = this.getCameraDistance();
-    this.controls.update();
-    this.emitCameraDistance();
+    const desiredDist = this.mode === 'assembly' ? 10.2 : this.getCameraDistance();
+    this.setCameraDistanceImmediate(desiredDist);
   }
 
   /* --------------------------------------------------------------------------
@@ -802,10 +831,16 @@ export class LabSceneController {
         // Strictly block rotation while holding a part
         this.moveDraggedPartOnTargetPlane(this.handDraggedPartId, cursorPoint.x, cursorPoint.y);
       } else if (this.handRotating) {
-        const dx = cursorPoint.x - this.lastHandCursor.x;
-        const dy = cursorPoint.y - this.lastHandCursor.y;
-        this.targetModelYaw += dx * 4.2;
-        this.targetModelPitch = Math.max(-0.92, Math.min(0.92, this.targetModelPitch + dy * 2.6));
+        const rawDx = cursorPoint.x - this.lastHandCursor.x;
+        const rawDy = cursorPoint.y - this.lastHandCursor.y;
+        const deadzone = 0.0022;
+        const dx = Math.abs(rawDx) < deadzone ? 0 : Math.max(-0.08, Math.min(0.08, rawDx));
+        const dy = Math.abs(rawDy) < deadzone ? 0 : Math.max(-0.08, Math.min(0.08, rawDy));
+        this.targetModelYaw += dx * 4.2 * this.rotationSpeedMultiplier;
+        this.targetModelPitch = Math.max(
+          -0.92,
+          Math.min(0.92, this.targetModelPitch + dy * 2.6 * this.rotationSpeedMultiplier),
+        );
         this.lastHandCursor = { ...cursorPoint };
       }
     }
@@ -1122,6 +1157,13 @@ export class LabSceneController {
 
     part.object.position.copy(this.dragLocalPos);
 
+    // Update floor projection halo under dragged part for crisp 3D depth feedback
+    this.tempVec.copy(this.dragLocalPos);
+    this.modelAnchor.localToWorld(this.tempVec);
+    this.dropHalo.position.set(this.tempVec.x, this.stageFloorY + 0.025, this.tempVec.z);
+    this.dropHaloMat.color.setHex(evalRes.magneticStrength > 0.25 ? 0x34d399 : 0x38bdf8);
+    this.dropHalo.visible = true;
+
     // Paint silhouette bright emerald green inside magnetic zone
     const ghost = this.ghostMap.get(partId);
     if (ghost) {
@@ -1195,6 +1237,18 @@ export class LabSceneController {
     if (result.snappedNow) {
       this.finishSnapVisuals(part, result.justCompleted);
     } else {
+      this.dropHalo.visible = false;
+      if (
+        this.assemblySubMode === 'step-by-step' &&
+        result.evaluation.withinSnapZone &&
+        this.callbacks.onOutOfOrderDrop
+      ) {
+        const next = this.assemblyTracker.getNextPart();
+        const req = next ? this.activeModel.parts.find((p) => p.spec.id === next.id) : null;
+        if (req && req.spec.id !== part.spec.id) {
+          this.callbacks.onOutOfOrderDrop(part.spec, req.spec);
+        }
+      }
       this.updateGhostStates();
     }
   }
@@ -1209,7 +1263,9 @@ export class LabSceneController {
     this.spawnSnapPulse(part.spec.assembledPosition, part.spec.boundingRadius);
     this.spawnSnapParticles(part.spec.assembledPosition, part.spec.boundingRadius);
     this.hintUntilMs = 0;
+    this.hintPartId = null;
     this.alignBeam.visible = false;
+    this.dropHalo.visible = false;
 
     this.callbacks.onPartSnapped(part.spec, justCompleted);
     this.callbacks.onAssemblyChange(this.assemblyTracker.getStatus(performance.now()));
@@ -1423,23 +1479,29 @@ export class LabSceneController {
         }
       }
 
-      // Gentle breathing pulse on next required part in Manual LEGO mode
-      if (this.mode === 'assembly' && this.assemblySubMode === 'step-by-step' && this.activeModel) {
-        const next = this.assemblyTracker.getNextPart();
-        if (next) {
-          const g = this.ghostMap.get(next.id);
-          if (g && g.group.visible) {
-            const p = 0.5 + 0.5 * Math.sin(this.totalElapsedSec * 4.2);
-            g.edgeMat.opacity = 0.52 + p * 0.44;
-          }
-          if (nowMs <= this.hintUntilMs) {
-            const part = this.activeModel.parts.find((pt) => pt.spec.id === next.id);
-            if (part) {
-              this.updateAlignBeam(part.object.position, part.spec.assembledPosition, 0xfbbf24);
+      // Hint beam works in BOTH 'free' and 'step-by-step' modes!
+      if (this.mode === 'assembly' && this.activeModel) {
+        if (this.assemblySubMode === 'step-by-step') {
+          const next = this.assemblyTracker.getNextPart();
+          if (next) {
+            const g = this.ghostMap.get(next.id);
+            if (g && g.group.visible) {
+              const p = 0.5 + 0.5 * Math.sin(this.totalElapsedSec * 4.2);
+              g.edgeMat.opacity = 0.52 + p * 0.44;
             }
-          } else if (!this.isHoldingPart) {
-            this.alignBeam.visible = false;
           }
+        }
+        if (nowMs <= this.hintUntilMs && this.hintPartId) {
+          const hinted = this.activeModel.parts.find((pt) => pt.spec.id === this.hintPartId);
+          if (hinted && !this.assemblyTracker.isSnapped(hinted.spec.id)) {
+            this.updateAlignBeam(hinted.object.position, hinted.spec.assembledPosition, 0xfbbf24);
+          } else {
+            this.hintUntilMs = 0;
+            this.hintPartId = null;
+          }
+        } else if (!this.isHoldingPart) {
+          this.alignBeam.visible = false;
+          this.dropHalo.visible = false;
         }
       }
 
@@ -1476,9 +1538,9 @@ export class LabSceneController {
       this.modelAnchor.rotation.y = this.currentModelYaw;
       this.modelAnchor.rotation.x = this.currentModelPitch;
 
-      const desiredTarget = this.tempVec.copy(this.defaultTarget).add(this.cameraGoalOffset);
-      this.controls.target.lerp(desiredTarget, Math.min(1, dt * 5));
       if (!this.twoHandZoomActive) {
+        const desiredTarget = this.tempVec.copy(this.defaultTarget).add(this.cameraGoalOffset);
+        this.controls.target.lerp(desiredTarget, Math.min(1, dt * 5));
         this.controls.update();
       }
 
@@ -1559,6 +1621,8 @@ export class LabSceneController {
     this.clearCurrentModel();
     this.alignBeamGeo.dispose();
     this.alignBeamMat.dispose();
+    this.dropHaloGeo.dispose();
+    this.dropHaloMat.dispose();
     this.stageDiscTexture?.dispose();
     this.stageDiscTexture = null;
     disposeObjectTree(this.stageGroup);

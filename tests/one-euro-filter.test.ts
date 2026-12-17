@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CURSOR_FILTER_PRESETS,
   createCursorFilter,
   createExplodeFilter,
   OneEuroFilter1D,
@@ -78,5 +79,25 @@ describe('OneEuroFilter2D', () => {
     f.reset();
     const afterReset = new OneEuroFilter2D({ minCutoff: 1.0, beta: 1.0 });
     expect(afterReset.filter(0.5, 0.5, 5)).toEqual({ x: 0.5, y: 0.5 });
+  });
+
+  it('supports live parameter retuning across smooth, balanced, and responsive presets', () => {
+    const smooth = createCursorFilter('smooth');
+    const fast = createCursorFilter('responsive');
+    smooth.filter(0.2, 0.2, 0);
+    fast.filter(0.2, 0.2, 0);
+    const sOut = smooth.filter(0.6, 0.6, 1 / 30);
+    const fOut = fast.filter(0.6, 0.6, 1 / 30);
+    expect(fOut.x).toBeGreaterThan(sOut.x);
+
+    smooth.setParameters(
+      CURSOR_FILTER_PRESETS.responsive.minCutoff,
+      CURSOR_FILTER_PRESETS.responsive.beta,
+      CURSOR_FILTER_PRESETS.responsive.dCutoff,
+    );
+    smooth.reset();
+    smooth.filter(0.2, 0.2, 1);
+    const retuned = smooth.filter(0.6, 0.6, 1 + 1 / 30);
+    expect(retuned.x).toBeCloseTo(fOut.x, 4);
   });
 });
