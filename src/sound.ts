@@ -9,6 +9,8 @@ export class LabAudioEngine {
   private lastHoverAt = 0;
   private lastExplodeTickAt = 0;
   private lastExplodeBucket = -1;
+  private snapNoiseBuffer: AudioBuffer | null = null;
+  private swipeNoiseBuffer: AudioBuffer | null = null;
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
@@ -141,21 +143,52 @@ export class LabAudioEngine {
     osc.stop(t + 0.042);
   }
 
+  /** Subtle crisp tactile tick the exact instant a pinch engages */
+  public playPinchEngage(): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(520, t);
+    osc.frequency.exponentialRampToValueAtTime(340, t + 0.028);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.024, t + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.032);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.036);
+  }
+
+  private getNoiseBuffer(ctx: AudioContext, kind: 'snap' | 'swipe'): AudioBuffer {
+    if (kind === 'snap' && this.snapNoiseBuffer) return this.snapNoiseBuffer;
+    if (kind === 'swipe' && this.swipeNoiseBuffer) return this.swipeNoiseBuffer;
+
+    const duration = kind === 'snap' ? 0.028 : 0.16;
+    const len = Math.floor(ctx.sampleRate * duration);
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    const power = kind === 'snap' ? 2.6 : 1.0;
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, power);
+    }
+
+    if (kind === 'snap') this.snapNoiseBuffer = buffer;
+    else this.swipeNoiseBuffer = buffer;
+    return buffer;
+  }
+
   /** Crisp tactile LEGO-style mechanical "clack" + harmonic lock chime */
   public playSnap(): void {
     const ctx = this.ready();
     if (!ctx) return;
     const t = ctx.currentTime;
 
-    // 1. Short ABS plastic "clack" transient (bandpass noise burst)
-    const burstLen = Math.floor(ctx.sampleRate * 0.028);
-    const buffer = ctx.createBuffer(1, burstLen, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < burstLen; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / burstLen, 2.6);
-    }
+    // 1. Short ABS plastic "clack" transient (cached bandpass noise burst)
     const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
+    noise.buffer = this.getNoiseBuffer(ctx, 'snap');
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.frequency.setValueAtTime(1750, t);
@@ -268,15 +301,8 @@ export class LabAudioEngine {
     if (!ctx) return;
     const t = ctx.currentTime;
 
-    const bufferSize = Math.floor(ctx.sampleRate * 0.16);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
-    }
-
     const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
+    noise.buffer = this.getNoiseBuffer(ctx, 'swipe');
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
@@ -319,6 +345,8 @@ export class LabAudioEngine {
   }
 
   public dispose(): void {
+    this.snapNoiseBuffer = null;
+    this.swipeNoiseBuffer = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

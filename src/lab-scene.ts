@@ -37,6 +37,7 @@ export interface LabSceneCallbacks {
   onOutOfOrderDrop?: (attempted: PartSpec, required: PartSpec) => void;
   onAnimationStatus: (text: string) => void;
   onCameraDistanceChange: (distance: number) => void;
+  onContextLost?: (lost: boolean) => void;
 }
 
 interface GhostEntry {
@@ -157,6 +158,8 @@ export class LabSceneController {
   private targetModelPitch = 0;
   private currentModelYaw = 0;
   private currentModelPitch = 0;
+  private modelYawVelocity = 0;
+  private modelPitchVelocity = 0;
   private rotationSpeedMultiplier = 1.0;
 
   // Explicit 2-hand zoom baseline
@@ -252,6 +255,7 @@ export class LabSceneController {
     this.controls.enablePan = false;
     this.controls.minDistance = CAMERA_ZOOM_LIMITS.minDistance;
     this.controls.maxDistance = CAMERA_ZOOM_LIMITS.maxDistance;
+    this.controls.minPolarAngle = 0.14;
     this.controls.maxPolarAngle = Math.PI * 0.88;
     this.controls.target.copy(this.defaultTarget);
     this.controls.update();
@@ -265,6 +269,7 @@ export class LabSceneController {
     });
 
     this.bindPointerEvents();
+    this.bindWebGLContextEvents();
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
@@ -378,13 +383,20 @@ export class LabSceneController {
     this.handRotating = false;
     this.alignedHoldPartId = null;
     this.hintUntilMs = 0;
+    this.hintPartId = null;
     this.alignBeam.visible = false;
+    this.dropHalo.visible = false;
 
     this.targetModelYaw = 0;
     this.targetModelPitch = 0;
     this.currentModelYaw = 0;
     this.currentModelPitch = 0;
+    this.modelYawVelocity = 0;
+    this.modelPitchVelocity = 0;
     this.modelAnchor.rotation.set(0, 0, 0);
+    if (this.mode === 'assembly') {
+      this.modelAnchor.updateMatrixWorld(true);
+    }
 
     this.buildGuideLines(model);
     this.callbacks.onSelectChange(null);
@@ -560,7 +572,10 @@ export class LabSceneController {
     this.targetModelPitch = 0;
     this.currentModelYaw = 0;
     this.currentModelPitch = 0;
+    this.modelYawVelocity = 0;
+    this.modelPitchVelocity = 0;
     this.modelAnchor.rotation.set(0, 0, 0);
+    this.modelAnchor.updateMatrixWorld(true);
 
     // Ensure comfortable wide distance so BOTH blueprint and loose semicircle tray fit cleanly
     this.setCameraDistanceImmediate(Math.max(this.getCameraDistance(), 10.2));
@@ -737,9 +752,11 @@ export class LabSceneController {
   public resetView(): void {
     this.targetModelYaw = 0;
     this.targetModelPitch = 0;
+    this.modelYawVelocity = 0;
+    this.modelPitchVelocity = 0;
     this.camera.position.copy(this.defaultCameraPos);
     this.controls.target.copy(this.defaultTarget).add(this.cameraGoalOffset);
-    const desiredDist = this.mode === 'assembly' ? 10.2 : this.getCameraDistance();
+    const desiredDist = this.mode === 'assembly' ? 10.2 : this.defaultCameraPos.distanceTo(this.defaultTarget);
     this.setCameraDistanceImmediate(desiredDist);
   }
 
@@ -780,6 +797,8 @@ export class LabSceneController {
 
     if (pinchJustStarted) {
       // Anchor lock prevents jump when transitioning into pinch
+      this.modelYawVelocity = 0;
+      this.modelPitchVelocity = 0;
       this.lastHandCursor = { ...cursorPoint };
       const hit = this.pickPartAtNormalized(selectionPoint.x, selectionPoint.y);
 
@@ -836,11 +855,13 @@ export class LabSceneController {
         const deadzone = 0.0022;
         const dx = Math.abs(rawDx) < deadzone ? 0 : Math.max(-0.08, Math.min(0.08, rawDx));
         const dy = Math.abs(rawDy) < deadzone ? 0 : Math.max(-0.08, Math.min(0.08, rawDy));
-        this.targetModelYaw += dx * 4.2 * this.rotationSpeedMultiplier;
-        this.targetModelPitch = Math.max(
-          -0.92,
-          Math.min(0.92, this.targetModelPitch + dy * 2.6 * this.rotationSpeedMultiplier),
-        );
+        const dYaw = dx * 4.2 * this.rotationSpeedMultiplier;
+        const dPitch = dy * 2.6 * this.rotationSpeedMultiplier;
+        this.targetModelYaw += dYaw;
+        this.targetModelPitch = Math.max(-0.92, Math.min(0.92, this.targetModelPitch + dPitch));
+        // Track gentle turntable momentum so releasing feels silky-smooth
+        this.modelYawVelocity = this.modelYawVelocity * 0.55 + dYaw * 10.0 * 0.45;
+        this.modelPitchVelocity = this.modelPitchVelocity * 0.55 + dPitch * 8.0 * 0.45;
         this.lastHandCursor = { ...cursorPoint };
       }
     }
@@ -975,6 +996,25 @@ export class LabSceneController {
   }
 
   private cleanupPointers: () => void = () => { };
+  private cleanupContext: () => void = () => { };
+
+  private bindWebGLContextEvents(): void {
+    const el = this.renderer.domElement;
+    const onLost = (ev: Event) => {
+      ev.preventDefault();
+      this.callbacks.onContextLost?.(true);
+    };
+    const onRestored = () => {
+      this.callbacks.onContextLost?.(false);
+      this.renderer.render(this.scene, this.camera);
+    };
+    el.addEventListener('webglcontextlost', onLost, false);
+    el.addEventListener('webglcontextrestored', onRestored, false);
+    this.cleanupContext = () => {
+      el.removeEventListener('webglcontextlost', onLost, false);
+      el.removeEventListener('webglcontextrestored', onRestored, false);
+    };
+  }
 
   /* --------------------------------------------------------------------------
    * Target-depth drag plane, hybrid snap & magnetic feedback
@@ -1532,6 +1572,23 @@ export class LabSceneController {
         this.emitCameraDistance();
       }
 
+      // Apply silky rotational inertia when hand releases a pinch spin
+      if (!this.handRotating && !this.isHoldingPart && !this.twoHandZoomActive) {
+        if (Math.abs(this.modelYawVelocity) > 0.008 || Math.abs(this.modelPitchVelocity) > 0.008) {
+          this.targetModelYaw += this.modelYawVelocity * dt;
+          this.targetModelPitch = Math.max(
+            -0.92,
+            Math.min(0.92, this.targetModelPitch + this.modelPitchVelocity * dt),
+          );
+          const damping = Math.pow(0.045, dt);
+          this.modelYawVelocity *= damping;
+          this.modelPitchVelocity *= damping;
+        } else {
+          this.modelYawVelocity = 0;
+          this.modelPitchVelocity = 0;
+        }
+      }
+
       // Smooth model rotation interpolation
       this.currentModelYaw += (this.targetModelYaw - this.currentModelYaw) * Math.min(1, dt * 9);
       this.currentModelPitch += (this.targetModelPitch - this.currentModelPitch) * Math.min(1, dt * 9);
@@ -1617,6 +1674,7 @@ export class LabSceneController {
       this.rafId = null;
     }
     this.cleanupPointers();
+    this.cleanupContext();
     this.resizeObserver.disconnect();
     this.clearCurrentModel();
     this.alignBeamGeo.dispose();

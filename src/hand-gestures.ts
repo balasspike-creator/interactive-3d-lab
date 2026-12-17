@@ -46,6 +46,8 @@ export const GESTURE_THRESHOLDS = {
   swipeWindowMs: 220,
   /** Fast horizontal velocity threshold (suppresses accidental explode during swipes) */
   fastMoveSpeedThreshold: 0.52,
+  /** Consecutive frames above pinchRelease required to release (prevents 1-frame motion-blur drops) */
+  pinchReleaseConfirmFrames: 2,
   /** Minimum valid 2-hand separation to prevent division blowup */
   twoHandMinSpan: 0.06,
   /** Gentle deadzone around 1.0 for 2-hand pinch zoom stability */
@@ -66,6 +68,8 @@ export interface ExplodeHysteresisState {
 export interface SingleHandState {
   handScale: number;
   pinchRatio: number;
+  /** Normalized pinch closing progress [0 = open, 1 = pinched] for proprioceptive ring feedback */
+  pinchProgress: number;
   isPinching: boolean;
   pinchJustStarted: boolean;
   pinchJustEnded: boolean;
@@ -97,6 +101,8 @@ export interface GestureFrame {
   handCount: number;
   handScale: number;
   pinchRatio: number;
+  /** Normalized pinch closing progress [0 = open, 1 = pinched] */
+  pinchProgress: number;
   isPinching: boolean;
   pinchJustStarted: boolean;
   pinchJustEnded: boolean;
@@ -152,6 +158,16 @@ export function computePinchRatio(landmarks: readonly Landmark[], aspect: number
   const handScale = computeHandScale(landmarks, aspect);
   if (handScale < 1e-4 || landmarks.length < 9) return Number.POSITIVE_INFINITY;
   return isoDist(landmarks[4], landmarks[8], aspect) / handScale;
+}
+
+/**
+ * Maps raw pinchRatio to [0..1] progress (0 when >= 0.72 open, 1 when <= 0.30 pinched).
+ */
+export function computePinchProgress(pinchRatio: number): number {
+  if (!Number.isFinite(pinchRatio)) return 0;
+  const open = 0.72;
+  const closed = GESTURE_THRESHOLDS.pinchEngage;
+  return Math.max(0, Math.min(1, (open - pinchRatio) / (open - closed)));
 }
 
 export function computePinchMidpoint(landmarks: readonly Landmark[]): Point2D {
@@ -282,6 +298,7 @@ interface PalmSample {
 class SingleHandTracker {
   private pinching = false;
   private anchorLocked = false;
+  private releaseFrames = 0;
   private anchorPoint: Point2D = { x: 0.5, y: 0.5 };
   private explodeState: ExplodeHysteresisState = { lockedAt: 'zero' };
 
@@ -292,6 +309,7 @@ class SingleHandTracker {
   ): SingleHandState {
     const handScale = computeHandScale(landmarks, aspect);
     const pinchRatio = computePinchRatio(landmarks, aspect);
+    const pinchProgress = computePinchProgress(pinchRatio);
     const palmCenter = computePalmCenter(landmarks);
 
     const rawIndex = landmarks[8] ?? { x: 0.5, y: 0.5, z: 0 };
@@ -309,18 +327,27 @@ class SingleHandTracker {
       this.anchorLocked = false;
     }
 
-    // Pinch hysteresis (< 0.30 engage, > 0.42 release)
+    // Pinch hysteresis (< 0.30 engage, > 0.42 release confirmed over consecutive frames)
     const wasPinching = this.pinching;
     if (!this.pinching && pinchRatio < GESTURE_THRESHOLDS.pinchEngage) {
       this.pinching = true;
+      this.releaseFrames = 0;
       if (!wasAnchorLocked) {
         this.anchorPoint = { ...cursorPoint };
         this.anchorLocked = true;
       }
-    } else if (this.pinching && pinchRatio > GESTURE_THRESHOLDS.pinchRelease) {
-      this.pinching = false;
-      if (pinchRatio >= GESTURE_THRESHOLDS.anchorLock) {
-        this.anchorLocked = false;
+    } else if (this.pinching) {
+      if (pinchRatio > GESTURE_THRESHOLDS.pinchRelease) {
+        this.releaseFrames++;
+        if (this.releaseFrames >= GESTURE_THRESHOLDS.pinchReleaseConfirmFrames) {
+          this.pinching = false;
+          this.releaseFrames = 0;
+          if (pinchRatio >= GESTURE_THRESHOLDS.anchorLock) {
+            this.anchorLocked = false;
+          }
+        }
+      } else {
+        this.releaseFrames = 0;
       }
     }
 
@@ -334,6 +361,7 @@ class SingleHandTracker {
     return {
       handScale,
       pinchRatio,
+      pinchProgress,
       isPinching: this.pinching,
       pinchJustStarted: !wasPinching && this.pinching,
       pinchJustEnded: wasPinching && !this.pinching,
@@ -350,6 +378,7 @@ class SingleHandTracker {
   public reset(): void {
     this.pinching = false;
     this.anchorLocked = false;
+    this.releaseFrames = 0;
     this.anchorPoint = { x: 0.5, y: 0.5 };
     this.explodeState = { lockedAt: 'zero' };
   }
@@ -451,6 +480,7 @@ export class HandGestureAnalyzer {
         handCount: 0,
         handScale: 0,
         pinchRatio: Number.POSITIVE_INFINITY,
+        pinchProgress: 0,
         isPinching: false,
         pinchJustStarted: false,
         pinchJustEnded: false,
@@ -531,6 +561,7 @@ export class HandGestureAnalyzer {
         handCount: validHands.length,
         handScale: s0.handScale,
         pinchRatio: s0.pinchRatio,
+        pinchProgress: s0.pinchProgress,
         isPinching: true,
         pinchJustStarted: false,
         pinchJustEnded: false,
@@ -559,6 +590,7 @@ export class HandGestureAnalyzer {
         handCount: validHands.length,
         handScale: s0.handScale,
         pinchRatio: s0.pinchRatio,
+        pinchProgress: s0.pinchProgress,
         isPinching: s0.isPinching,
         pinchJustStarted: false,
         pinchJustEnded: false,
@@ -627,6 +659,7 @@ export class HandGestureAnalyzer {
       handCount: validHands.length,
       handScale: s0.handScale,
       pinchRatio: s0.pinchRatio,
+      pinchProgress: s0.pinchProgress,
       isPinching: s0.isPinching,
       pinchJustStarted: s0.pinchJustStarted,
       pinchJustEnded: s0.pinchJustEnded,

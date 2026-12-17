@@ -5,6 +5,7 @@ import {
   computeHandOpenness,
   computeHandScale,
   computePalmCenter,
+  computePinchProgress,
   computePinchRatio,
   computeTwoHandZoomDistance,
   evaluateHorizontalSwipe,
@@ -145,12 +146,23 @@ describe('pinch hysteresis, pre-pinch anchor lock, and zero passive zoom', () =>
     expect(f4.isPinching).toBe(true);
     expect(f4.zoomDelta).toBe(0);
 
+    // 1-frame spike above 0.42 must NOT accidentally drop a pinched part
+    const h5Spike = makeSyntheticHand({ scale: 0.14, pinchDistFactor: 0.58 });
+    const f5Spike = analyzer.update(h5Spike, 140, 4 / 3);
+    expect(f5Spike.isPinching).toBe(true);
+    expect(f5Spike.pinchJustEnded).toBe(false);
+
+    // Second consecutive frame above 0.42 confirms intentional release
     const h5 = makeSyntheticHand({ scale: 0.14, pinchDistFactor: 0.58 });
-    const f5 = analyzer.update(h5, 140, 4 / 3);
+    const f5 = analyzer.update(h5, 175, 4 / 3);
     expect(f5.isPinching).toBe(false);
     expect(f5.pinchJustEnded).toBe(true);
     expect(f5.anchorLocked).toBe(false);
     expect(f5.zoomDelta).toBe(0);
+    expect(computePinchProgress(0.75)).toBe(0);
+    expect(computePinchProgress(0.51)).toBeCloseTo(0.5, 2);
+    expect(computePinchProgress(0.28)).toBe(1);
+    expect(computePinchProgress(Number.POSITIVE_INFINITY)).toBe(0);
   });
 });
 
@@ -198,9 +210,12 @@ describe('symmetric reversible 2-hand pinch zoom', () => {
     expect(frameSpread.twoHandZoom.ratio).toBeGreaterThan(1.5);
     expect(frameSpread.swipe).toBeNull();
 
-    // Release one hand -> cleanly ends 2-hand zoom without triggering false pinch click
+    // 1-frame spike on one hand stays safely locked inside two-hand zoom;
+    // 2nd consecutive open frame confirms intentional exit without false click.
     const rightReleased = makeSyntheticHand({ cx: 0.84, pinchDistFactor: 0.72 });
-    const frameEnd = analyzer.updateMulti([leftWide, rightReleased], 160, aspect);
+    const frameHold = analyzer.updateMulti([leftWide, rightReleased], 160, aspect);
+    expect(frameHold.twoHandZoom.active).toBe(true);
+    const frameEnd = analyzer.updateMulti([leftWide, rightReleased], 195, aspect);
     expect(frameEnd.twoHandZoom.active).toBe(false);
     expect(frameEnd.twoHandZoom.justEnded).toBe(true);
     expect(frameEnd.pinchJustStarted).toBe(false);
@@ -296,10 +311,12 @@ describe('persistent hand identity and active-area reach mapping', () => {
     ], 80, aspect);
     expect(p3.state).toBe('two-hand-zoom');
 
-    const p4 = analyzer.updateMulti([
+    const openBoth = [
       makeSyntheticHand({ cx: 0.35, pinchDistFactor: 0.72 }),
       makeSyntheticHand({ cx: 0.65, pinchDistFactor: 0.72 }),
-    ], 120, aspect);
+    ];
+    analyzer.updateMulti(openBoth, 120, aspect);
+    const p4 = analyzer.updateMulti(openBoth, 155, aspect);
     expect(p4.state).toBe('pointing');
     expect(p4.twoHandZoom.justEnded).toBe(true);
     expect(p4.pinchJustStarted).toBe(false);

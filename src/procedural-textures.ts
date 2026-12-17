@@ -212,7 +212,7 @@ export function createStageDiscTexture(): THREE.CanvasTexture | null {
   for (let deg = 0; deg < 360; deg += 15) {
     const a = (deg * Math.PI) / 180;
     const major = deg % 45 === 0;
-    const r0 = major ? 226 : 234;
+    const r0 = major ? 224 : 234;
     const r1 = 242;
     ctx.lineWidth = major ? 2 : 1;
     ctx.beginPath();
@@ -220,6 +220,16 @@ export function createStageDiscTexture(): THREE.CanvasTexture | null {
     ctx.lineTo(half + Math.cos(a) * r1, half + Math.sin(a) * r1);
     ctx.stroke();
   }
+
+  // Optical bench center crosshairs
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(half - 242, half);
+  ctx.lineTo(half + 242, half);
+  ctx.moveTo(half, half - 242);
+  ctx.lineTo(half, half + 242);
+  ctx.stroke();
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -235,27 +245,31 @@ export function createStageDiscTexture(): THREE.CanvasTexture | null {
 export function createProceduralTextureSet(): ProceduralTextureSet | null {
   if (typeof document === 'undefined') return null;
 
-  const brushed = generateBrushedMaps();
-  const cast = generateCastMaps();
-  const organic = generateOrganicMaps();
-  const ceramicRoughness = generateCeramicRoughness();
+  try {
+    const brushed = generateBrushedMaps();
+    const cast = generateCastMaps();
+    const organic = generateOrganicMaps();
+    const ceramicRoughness = generateCeramicRoughness();
 
-  return {
-    brushedBump: brushed.bump,
-    brushedRoughness: brushed.roughness,
-    castBump: cast.bump,
-    castRoughness: cast.roughness,
-    organicBump: organic.bump,
-    organicRoughness: organic.roughness,
-    ceramicRoughness,
-    dispose: () => {
-      brushed.bump.dispose();
-      brushed.roughness.dispose();
-      cast.bump.dispose();
-      cast.roughness.dispose();
-      organic.bump.dispose();
-      organic.roughness.dispose();
-      ceramicRoughness.dispose();
-    },
-  };
+    return {
+      brushedBump: brushed.bump,
+      brushedRoughness: brushed.roughness,
+      castBump: cast.bump,
+      castRoughness: cast.roughness,
+      organicBump: organic.bump,
+      organicRoughness: organic.roughness,
+      ceramicRoughness,
+      dispose: () => {
+        brushed.bump.dispose();
+        brushed.roughness.dispose();
+        cast.bump.dispose();
+        cast.roughness.dispose();
+        organic.bump.dispose();
+        organic.roughness.dispose();
+        ceramicRoughness.dispose();
+      },
+    };
+  } catch {
+    return null;
+  }
 }

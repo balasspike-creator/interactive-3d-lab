@@ -1165,10 +1165,10 @@ input[type='range']::-webkit-slider-thumb {
 
 .toast {
   position: fixed;
-  bottom: 74px;
+  top: 76px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 45;
+  z-index: 48;
   padding: 8px 15px;
   border-radius: var(--radius-pill);
   font-size: 0.78rem;
@@ -1263,6 +1263,13 @@ input[type='range']::-webkit-slider-thumb {
     bottom: 78px;
     left: 10px;
   }
+  .hand-settings {
+    bottom: 180px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    max-width: 280px;
+  }
   .camera-widget canvas,
   .camera-ring {
     width: 82px;
@@ -1298,5 +1305,41 @@ input[type='range']::-webkit-slider-thumb {
   }
   .guide-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ============================================================================
+ * Accessibility, Keyboard Focus & Reduced Motion
+ * ========================================================================== */
+
+button:focus-visible,
+label[data-air-interactive]:focus-within,
+input[type='range']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.part-drawer::-webkit-scrollbar,
+.dock::-webkit-scrollbar,
+.model-switcher::-webkit-scrollbar {
+  width: 6px;
+  height: 5px;
+}
+
+.part-drawer::-webkit-scrollbar-thumb,
+.dock::-webkit-scrollbar-thumb,
+.model-switcher::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot,
+  .cam-dot.loading,
+  .part-drawer {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
   }
 }

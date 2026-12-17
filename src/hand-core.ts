@@ -336,6 +336,12 @@ export class HandTrackerCore {
   private tick(): void {
     if (!this.running || !this.landmarker) return;
 
+    // Pause inference while browser tab is hidden to save CPU/battery
+    if (document.hidden) {
+      this.scheduleNextTick(250);
+      return;
+    }
+
     const now = performance.now();
     const elapsed = now - this.lastDetectMs;
 

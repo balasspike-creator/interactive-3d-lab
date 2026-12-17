@@ -125,6 +125,7 @@ const cameraRing = document.getElementById('camera-ring')!;
 const cameraStatusDot = document.getElementById('camera-status-dot')!;
 const cameraStatusText = document.getElementById('camera-status-text')!;
 const airCursor = document.getElementById('air-cursor')!;
+const airCursorRing = airCursor.querySelector('.air-cursor-ring') as HTMLElement;
 const airCursorBadge = document.getElementById('air-cursor-badge')!;
 const airDwellRing = document.getElementById('air-dwell-ring') as unknown as SVGCircleElement;
 
@@ -308,6 +309,14 @@ const labScene = new LabSceneController(viewport, {
   },
   onCameraDistanceChange: (distance) => {
     updateZoomMeter(distance);
+  },
+  onContextLost: (lost) => {
+    showToast(
+      lost
+        ? 'Contexto 3D interrompido — a recuperar WebGL...'
+        : 'Contexto 3D restaurado com sucesso!',
+      3000,
+    );
   },
 });
 
@@ -617,6 +626,16 @@ const handTracker = new HandTrackerCore(cameraPreview, {
     airCursor.classList.remove('hidden', 'zooming');
     airCursor.classList.toggle('locked', frame.anchorLocked && !frame.isPinching);
     airCursor.classList.toggle('pinching', frame.isPinching);
+
+    // Proprioceptive visual feedback: ring shrinks smoothly as thumb closes toward index
+    const ringSize = frame.isPinching ? 17 : Math.round(30 - frame.pinchProgress * 11);
+    airCursorRing.style.width = `${ringSize}px`;
+    airCursorRing.style.height = `${ringSize}px`;
+
+    if (frame.pinchJustStarted) {
+      audio.unlock();
+      audio.playPinchEngage();
+    }
 
     const badgeText =
       frame.state === 'dragging-part'
@@ -1054,6 +1073,10 @@ function wireControls(): void {
   });
 
   window.addEventListener('beforeunload', () => {
+    if (handLossTimer !== null) {
+      window.clearTimeout(handLossTimer);
+      handLossTimer = null;
+    }
     cancelSpeech();
     handTracker.dispose();
     labScene.dispose();
