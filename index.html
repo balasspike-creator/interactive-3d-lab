@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="pt-PT">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Laboratório Interativo 3D · Educação & Engenharia</title>
+    <meta
+      name="description"
+      content="Laboratório interativo 3D controlado por gestos da mão (zoom com 2 mãos, pinça, vista explodida), montagem estilo LEGO, narração pt-PT e importação GLB/GLTF."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Space+Grotesk:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <!-- 3D Viewport -->
+      <main id="viewport" aria-label="Palco 3D do Laboratório"></main>
+
+      <!-- Air Cursor (shown when hand tracking is active) -->
+      <div id="air-cursor" class="air-cursor hidden" aria-hidden="true">
+        <svg class="air-dwell-svg" viewBox="0 0 44 44">
+          <circle class="air-dwell-track" cx="22" cy="22" r="18" />
+          <circle id="air-dwell-ring" class="air-dwell-progress" cx="22" cy="22" r="18" />
+        </svg>
+        <span class="air-cursor-ring"></span>
+        <span class="air-cursor-dot"></span>
+      </div>
+
+      <!-- Two-Hand Zoom Visual Bar (Top-Center when pinching with 2 hands) -->
+      <div id="two-hand-zoom-hud" class="zoom-banner glass hidden" aria-live="polite">
+        <span class="zoom-banner-label">Zoom 2 Mãos</span>
+        <div class="zoom-bar-track">
+          <div id="two-hand-zoom-fill" class="zoom-bar-fill" style="width: 50%"></div>
+        </div>
+        <span id="two-hand-zoom-pct" class="mono zoom-banner-val">100%</span>
+      </div>
+
+      <!-- Floating Hover Label -->
+      <div id="hover-label" class="hover-label hidden" role="status" aria-live="polite">
+        <span class="hover-dot"></span>
+        <span id="hover-label-text"></span>
+      </div>
+
+      <!-- Top HUD Bar -->
+      <header class="hud-top">
+        <div class="brand glass">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
+              <path d="M12 22V12M21 7l-9 5-9-5" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">Laboratório 3D</span>
+            <span class="brand-sub" id="model-discipline">Engenharia Mecânica</span>
+          </div>
+        </div>
+
+        <nav class="model-switcher glass" aria-label="Modelos do Laboratório" id="model-switcher"></nav>
+
+        <div class="top-actions">
+          <label class="btn glass btn-icon-label" title="Importar ficheiro .glb ou .gltf" data-air-interactive>
+            <input type="file" id="glb-file-input" accept=".glb,.gltf" hidden />
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>Importar GLB</span>
+          </label>
+
+          <button id="btn-voice" class="btn glass btn-chip-top" title="Narrador educativo em Português (pt-PT)" data-air-interactive>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="23" />
+              <line x1="8" y1="23" x2="16" y2="23" />
+            </svg>
+            <span id="btn-voice-label">Voz: OFF</span>
+          </button>
+
+          <button id="btn-audio" class="btn glass btn-icon" title="Ativar/silenciar efeitos sonoros" aria-label="Ativar ou silenciar áudio" data-air-interactive>
+            <svg id="icon-audio-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+              <path d="M19 5a10 10 0 0 1 0 14" />
+            </svg>
+            <svg id="icon-audio-off" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="23" y1="9" x2="17" y2="15" />
+              <line x1="17" y1="9" x2="23" y2="15" />
+            </svg>
+          </button>
+
+          <button id="btn-camera" class="btn btn-primary" data-air-interactive>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 11V6a2 2 0 0 0-4 0v5" />
+              <path d="M14 10V4a2 2 0 0 0-4 0v6" />
+              <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
+              <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+            </svg>
+            <span id="btn-camera-label">Ativar Gestos</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Live Model Context Caption (Top Left) -->
+      <div class="model-caption glass" id="model-caption">
+        <h1 id="model-title">Motor Monocilíndrico</h1>
+        <p id="model-subtitle">Ciclo Otto de 4 Tempos</p>
+        <div id="anim-status-pill" class="status-badge hidden">
+          <span class="pulse-dot"></span>
+          <span id="anim-status-text"></span>
+        </div>
+      </div>
+
+      <!-- Large On-Screen Air-Friendly Camera Zoom Controls (Left Center) -->
+      <aside class="zoom-rail glass" aria-label="Controlos de Zoom da Câmara">
+        <button id="btn-zoom-in" class="zoom-btn" title="Aproximar (Zoom +)" aria-label="Zoom In" data-air-interactive>+</button>
+        <div class="zoom-meter" title="Distância da câmara">
+          <div id="zoom-meter-fill" class="zoom-meter-fill" style="height: 55%"></div>
+        </div>
+        <button id="btn-zoom-out" class="zoom-btn" title="Afastar (Zoom −)" aria-label="Zoom Out" data-air-interactive>−</button>
+        <button id="btn-reset-view" class="zoom-btn zoom-reset" title="Repor Câmara (R)" aria-label="Repor Câmara" data-air-interactive>R</button>
+      </aside>
+
+      <!-- Guided LEGO Assembly HUD -->
+      <section id="assembly-hud" class="assembly-hud glass hidden" aria-label="Progresso da Montagem LEGO">
+        <div class="assembly-top-row">
+          <div class="submode-toggle" role="group" aria-label="Modo de montagem">
+            <button id="btn-sub-free" class="sub-btn active" data-air-interactive>Livre</button>
+            <button id="btn-sub-step" class="sub-btn" data-air-interactive>Passo a Passo</button>
+          </div>
+          <span class="assembly-metric" id="assembly-counter">0 / 0</span>
+          <span class="assembly-metric mono" id="assembly-timer">00:00</span>
+        </div>
+        <div class="assembly-step-banner" id="assembly-step-banner">Passo 1/8: Encaixa o Bloco do Cilindro</div>
+        <div class="progress-track">
+          <div id="assembly-progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="assembly-actions-row">
+          <button id="btn-assembly-hint" class="btn-chip" data-air-interactive>Dica / Mostrar Encaixe</button>
+          <button id="btn-assembly-auto" class="btn-chip" data-air-interactive>Encaixar Peça Atual</button>
+          <button id="btn-assembly-restart" class="btn-chip" data-air-interactive>Recomeçar</button>
+        </div>
+      </section>
+
+      <!-- Completion Banner -->
+      <div id="assembly-complete" class="complete-modal glass hidden" role="dialog" aria-live="assertive">
+        <div class="complete-icon" aria-hidden="true">✓</div>
+        <h2>Modelo 100% Montado!</h2>
+        <p id="complete-summary">Excelente trabalho de montagem no laboratório.</p>
+        <div class="complete-actions">
+          <button id="btn-complete-replay" class="btn btn-primary" data-air-interactive>Repetir Desafio</button>
+          <button id="btn-complete-explore" class="btn glass" data-air-interactive>Explorar Modelo</button>
+        </div>
+      </div>
+
+      <!-- Right Automatic Educational Inspection Card -->
+      <aside id="part-drawer" class="part-drawer glass hidden" aria-label="Explicação educativa da peça">
+        <div class="drawer-header">
+          <span class="part-category">
+            <span id="part-icon" aria-hidden="true">⚙️</span>
+            <span id="part-category">Categoria</span>
+          </span>
+          <div class="drawer-header-actions">
+            <button id="btn-speak-part" class="btn-icon-sm" title="Ouvir explicação em português" aria-label="Ouvir explicação" data-air-interactive>🔊</button>
+            <button id="btn-close-drawer" class="btn-icon-sm" aria-label="Fechar ficha técnica" data-air-interactive>✕</button>
+          </div>
+        </div>
+        <h2 id="part-name">Nome da Peça</h2>
+
+        <div class="edu-blocks">
+          <div class="edu-block">
+            <span class="edu-label">Para que serve</span>
+            <p id="part-purpose"></p>
+          </div>
+          <div class="edu-block">
+            <span class="edu-label">Onde encaixa</span>
+            <p id="part-connection"></p>
+          </div>
+          <div class="edu-block edu-fact">
+            <span class="edu-label">Curiosidade / Dado técnico</span>
+            <p id="part-funfact"></p>
+          </div>
+        </div>
+
+        <div id="part-metrics" class="part-metrics"></div>
+
+        <div class="drawer-nav" id="drawer-nav">
+          <button id="btn-prev-part" class="btn glass btn-sm" data-air-interactive>← Anterior</button>
+          <span id="part-index-label" class="mono muted">1 / 8</span>
+          <button id="btn-next-part" class="btn glass btn-sm" data-air-interactive>Seguinte →</button>
+        </div>
+      </aside>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast glass hidden" role="status" aria-live="polite"></div>
+
+      <!-- Corner Circular Camera Preview -->
+      <div id="camera-widget" class="camera-widget hidden" aria-label="Pré-visualização da câmara">
+        <canvas id="camera-preview" width="160" height="160"></canvas>
+        <div class="camera-ring" id="camera-ring"></div>
+        <div class="camera-meta glass">
+          <span id="camera-status-dot" class="cam-dot"></span>
+          <span id="camera-status-text">A iniciar...</span>
+        </div>
+      </div>
+
+      <!-- Bottom Control Dock -->
+      <footer class="hud-bottom">
+        <div class="dock glass">
+          <div class="mode-toggle" role="group" aria-label="Modo do laboratório">
+            <button id="btn-mode-explore" class="seg-btn active" data-air-interactive>Explorar</button>
+            <button id="btn-mode-assembly" class="seg-btn" data-air-interactive>Montagem LEGO</button>
+          </div>
+
+          <div class="dock-divider"></div>
+
+          <div class="explode-control" id="explode-control-group">
+            <label for="explode-slider" class="control-label">
+              <span>Explodir</span>
+              <span id="explode-value" class="mono">0%</span>
+            </label>
+            <input id="explode-slider" type="range" min="0" max="100" value="0" step="1" />
+          </div>
+
+          <button id="btn-hand-explode" class="btn-chip active hidden" title="Controlar vista explodida abrindo e fechando a mão (desativado na Montagem LEGO)" data-air-interactive>
+            Explosão pela Mão
+          </button>
+
+          <button id="btn-toggle-anim" class="btn-chip active" data-air-interactive>
+            <span class="pulse-dot"></span>
+            <span id="btn-toggle-anim-label">Ciclo 4 Tempos</span>
+          </button>
+
+          <button id="btn-gesture-help" class="btn-icon-sm help-btn" title="Guia de gestos e atalhos" aria-label="Guia de gestos" data-air-interactive>?</button>
+        </div>
+
+        <div id="gesture-guide" class="gesture-guide glass hidden" role="region" aria-label="Guia de interação">
+          <div class="guide-grid">
+            <div><strong>1 Dedo (Apontar)</strong><span>Move cursor e destaca peças</span></div>
+            <div><strong>Pinça (Peça)</strong><span>Agarra peça e abre explicação</span></div>
+            <div><strong>Pinça (Vazio)</strong><span>Roda modelo 3D (sem zoom)</span></div>
+            <div><strong>2 Mãos em Pinça</strong><span>Zoom in / out simétrico</span></div>
+            <div><strong>Abrir / Fechar Mão</strong><span>Vista explodida (só em Explorar)</span></div>
+            <div><strong>Deslize Horizontal</strong><span>Trocar modelo (mão livre)</span></div>
+          </div>
+        </div>
+      </footer>
+
+      <!-- Full-window Drag & Drop Overlay for GLB / GLTF -->
+      <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+        <div class="drop-card glass">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
+            <path d="M12 22V12M21 7l-9 5-9-5" />
+          </svg>
+          <h2>Largue o ficheiro .glb ou .gltf</h2>
+          <p>O modelo será normalizado e preparado para inspeção e montagem LEGO.</p>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
